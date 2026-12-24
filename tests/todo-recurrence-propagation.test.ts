@@ -263,6 +263,21 @@ test("a parked occurrence gets the rule but keeps its date; the revive re-dates 
   assert.deepEqual(ruleOf(parked), ruleOf(MON_TUE_WED));
 });
 
+test("deleting a completed occurrence revives the next slot with its updated rule", async () => {
+  await insertSeries(MON_TUE_WED, [
+    { id: "occ-done", date: "2026-10-27", status: "done" },
+    { id: "occ-parked", date: "2026-10-28", status: "archived" },
+  ]);
+  await todosService.propagateRecurrenceRule(USER_ID, "root", NOW);
+
+  await todosService.deleteTodo(USER_ID, "occ-done", "this");
+
+  assert.ok((await getTodo("occ-done")).deleted_at);
+  const next = await getTodo("occ-parked");
+  assert.equal(next.status, "open");
+  assert.deepEqual(ruleOf(next), ruleOf(MON_TUE_WED));
+});
+
 test("a frog occurrence keeps its frog flag on the new day", async () => {
   await insertSeries(MON_TUE_WED, [
     {

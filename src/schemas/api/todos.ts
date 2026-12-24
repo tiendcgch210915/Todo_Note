@@ -77,12 +77,22 @@ export type CompleteTodoInput = z.infer<typeof CompleteTodoSchema>;
 export const DeleteTodoQuerySchema = z
   .object({
     scope: z
-      .enum(["this", "future", "this_and_future", "all"])
+      .enum(["this", "future", "this_and_future", "all", "today_and_future"])
       .optional()
       .default("this"),
+    from_date: z.iso.date().optional(),
   })
-  .transform(({ scope }) => ({
-    scope: scope === "this_and_future" ? ("future" as const) : scope,
+  .refine(
+    ({ scope, from_date }) => scope !== "today_and_future" || from_date !== undefined,
+    { path: ["from_date"], message: "from_date is required for today_and_future" }
+  )
+  .transform(({ scope, from_date }) => ({
+    scope: scope === "this_and_future"
+      ? ("future" as const)
+      : scope === "today_and_future"
+        ? ("all" as const)
+        : scope,
+    from_date,
   }));
 export type DeleteTodoQueryInput = z.infer<typeof DeleteTodoQuerySchema>;
 

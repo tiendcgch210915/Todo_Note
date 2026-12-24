@@ -9,6 +9,7 @@ const { createNotificationTables } = await import("./helpers/migrations.js");
 const todosService = await import("../src/services/todos.js");
 const syncService = await import("../src/services/sync.service.js");
 const todosRepo = await import("../src/repositories/todos.js");
+const { listDailyTodoLogs } = await import("../src/services/daily-todo-logs.js");
 const { createDailyTodoLogTables, clearDailyTodoLogTables } = await import(
   "./helpers/daily-todo-log-tables.js"
 );
@@ -454,6 +455,84 @@ test("delete scope this keeps the recurrence alive when no later occurrence exis
   assert.equal(next.deleted_at, null);
 });
 
+for (const [type, nextDate, weekdays] of [
+  ["daily", "2026-06-18", null],
+  ["weekly", "2026-06-24", "3"],
+] as const) {
+  test(`sync delete advances an archived ${type} occurrence once across retries`, async () => {
+    await insertTodo("todo-template", {
+      status: "archived",
+      scheduled_date: "2026-06-17",
+      recurrence_type: type,
+      recurrence_interval: 1,
+      recurrence_days_of_week: weekdays,
+    });
+    await insertTodo("todo-child", {
+      parent_id: "todo-template", scheduled_date: null, status: "done",
+    });
+    await insertTodo("todo-grandchild", { parent_id: "todo-child", scheduled_date: null });
+    await insertTag("tag-1");
+    await attachTag("todo-template", "tag-1");
+    await attachTag("todo-grandchild", "tag-1");
+
+    const deletedAt = "2026-06-17T08:00:00.000Z";
+    const operation = {
+      op: "delete" as const,
+      type: "todo" as const,
+      payload: {
+        id: "todo-template", delete_scope: "this", deleted_at: deletedAt, updated_at: deletedAt,
+      },
+    };
+    const expected = [{ id: "todo-template", status: "applied" }];
+    assert.deepEqual(await syncService.processPush(USER_ID, [operation]), expected);
+
+    const next = await todosRepo.findRecurringOccurrenceByDate(USER_ID, "todo-template", nextDate);
+    assert.ok(next);
+    assert.equal(next.status, "open");
+    assert.equal(next.recurrence_type, type);
+    assert.deepEqual(await todoTagIds(next.id), ["tag-1"]);
+    const [child] = await liveChildren(next.id);
+    assert.equal(child.status, "open");
+    const [grandchild] = await liveChildren(child.id as string);
+    assert.deepEqual(await todoTagIds(grandchild.id as string), ["tag-1"]);
+    const successorIds = [next.id, child.id, grandchild.id].sort();
+    assert.deepEqual((await liveTodoIds()).sort(), successorIds);
+    assert.equal(await countTodos(), 6);
+
+    assert.deepEqual(await syncService.processPush(USER_ID, [operation]), expected);
+    assert.deepEqual((await liveTodoIds()).sort(), successorIds);
+    assert.equal(await countTodos(), 6);
+  });
+}
+
+test("delete scope this reuses a legacy projection in the next slot", async () => {
+  await insertTodo("todo-template");
+  await insertTodo("todo-projection", {
+    scheduled_date: "2026-06-17",
+    recurrence_template_id: "todo-template",
+    recurrence_type: null,
+    recurrence_end_date: null,
+  });
+  await insertTag("tag-1");
+  await attachTag("todo-template", "tag-1");
+
+  await todosService.deleteTodo(USER_ID, "todo-template", "this");
+
+  assert.deepEqual(await liveTodoIds(), ["todo-projection"]);
+  assert.equal((await getTodo("todo-projection")).recurrence_type, "daily");
+  assert.deepEqual(await todoTagIds("todo-projection"), ["tag-1"]);
+});
+
+test("delete scope this cascades a one-off without creating a successor", async () => {
+  await insertTodo("todo-one-off", { recurrence_type: null, recurrence_end_date: null });
+  await insertTodo("todo-child", { parent_id: "todo-one-off", scheduled_date: null });
+
+  await todosService.deleteTodo(USER_ID, "todo-one-off", "this");
+
+  assert.deepEqual(await liveTodoIds(), []);
+  assert.equal(await countTodos(), 2);
+});
+
 test("delete scope future removes the selected date and every later occurrence including done todos", async () => {
   await insertTodo("todo-template", {
     recurrence_end_date: "2026-12-31",
@@ -492,7 +571,7 @@ test("delete scope future removes the selected date and every later occurrence i
   assert.equal(await countTodos(), 4);
 });
 
-test("delete scope all removes the complete series but never another user's rows", async () => {
+test("delete scope all uses the action day and preserves the series history", async () => {
   await insertTodo("todo-template");
   await insertTodo("todo-past", {
     status: "done",
@@ -514,10 +593,107 @@ test("delete scope all removes the complete series but never another user's rows
     recurrence_template_id: "todo-template",
   });
 
-  await todosService.deleteTodo(USER_ID, "todo-selected", "all");
+  await todosService.deleteTodo(USER_ID, "todo-future", "all", "2026-06-16T18:00:00.000Z");
 
-  assert.deepEqual(await liveTodoIds(), []);
+  assert.deepEqual(await liveTodoIds(), ["todo-past", "todo-template"]);
+  assert.equal((await getTodo("todo-past")).status, "done");
+  assert.equal((await getTodo("todo-template")).recurrence_end_date, "2026-06-16");
+  assert.equal((await todosService.completeTodo(USER_ID, "todo-template", {})).next_recurring_todo, null);
   assert.deepEqual(await liveTodoIds("another-user"), ["foreign-row"]);
+});
+
+for (const scope of ["today_and_future", "all"]) {
+  test(`offline sync ${scope} keeps its cutoff after midnight without a matching todo ID`, async (t) => {
+    const completedAt = "2026-06-15T08:30:00.000Z";
+    const cutoffCompletedAt = "2026-06-17T08:30:00.000Z";
+    await insertTodo("todo-template", { deleted_at: OLD });
+    await insertTodo("todo-past", {
+      scheduled_date: "2026-06-15",
+      status: "done",
+      completed_at: completedAt,
+      recurrence_template_id: "todo-template",
+    });
+    await insertTodo("todo-today", {
+      scheduled_date: "2026-06-17",
+      status: "done",
+      completed_at: cutoffCompletedAt,
+      recurrence_template_id: "todo-template",
+    });
+    await insertTodo("todo-tomorrow", {
+      scheduled_date: "2026-06-18",
+      recurrence_template_id: "todo-template",
+    });
+    await insertTodo("todo-tomorrow-child", { parent_id: "todo-tomorrow", scheduled_date: null });
+    await insertTodo("todo-projection", {
+      scheduled_date: "2026-06-16",
+      recurrence_template_id: "todo-template",
+      recurrence_type: null,
+      recurrence_end_date: null,
+    });
+    await insertTodo("foreign-row", {
+      user_id: "another-user",
+      scheduled_date: "2026-06-17",
+      recurrence_template_id: "todo-template",
+    });
+
+    // Queue at 23:55 on June 17 in Vietnam, then reconnect at 00:05 on June 18.
+    const queuedAt = "2026-06-17T16:55:00.000Z";
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-06-17T17:05:00.000Z") });
+    const operationId = "delete-operation-id";
+    assert.equal(await todosRepo.getTodoById(operationId), null);
+    const operation = {
+      op: "delete" as const,
+      type: "todo" as const,
+      payload: {
+        id: operationId,
+        delete_scope: scope,
+        recurrence_template_id: "todo-template",
+        delete_from_date: "2026-06-17",
+        deleted_at: queuedAt,
+        updated_at: queuedAt,
+      },
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await syncService.processPush(USER_ID, [operation]), [
+        { id: operationId, status: "applied" },
+      ]);
+    }
+    assert.equal(await todosRepo.getTodoById(operationId), null);
+    assert.deepEqual(await liveTodoIds(), ["todo-past", "todo-projection"]);
+    assert.deepEqual(await liveTodoIds("another-user"), ["foreign-row"]);
+    const past = await getTodo("todo-past");
+    assert.equal(past.scheduled_date, "2026-06-15");
+    assert.equal(past.status, "done");
+    assert.equal(past.completed_at, completedAt);
+    assert.equal(past.recurrence_end_date, "2026-06-16");
+    const [closedTodo] = await listDailyTodoLogs(USER_ID, "2026-06-17");
+    assert.equal(closedTodo.todo_id, "todo-today");
+    assert.equal(closedTodo.completed_at, cutoffCompletedAt);
+    await todosService.deleteTodo(USER_ID, "todo-projection", "this");
+    assert.deepEqual(await liveTodoIds(), ["todo-past"]);
+  });
+}
+
+test("legacy sync all derives the cutoff from the action date for an edited occurrence", async () => {
+  await insertTodo("todo-template", { updated_at: "2026-06-20T00:00:00.000Z" });
+  await insertTodo("todo-today", {
+    scheduled_date: "2026-06-17",
+    recurrence_template_id: "todo-template",
+  });
+
+  const results = await syncService.processPush(USER_ID, [{
+    op: "delete",
+    type: "todo",
+    payload: {
+      id: "todo-template",
+      scope: "all",
+      updated_at: "2026-06-16T18:00:00.000Z",
+    },
+  }]);
+
+  assert.deepEqual(results, [{ id: "todo-template", status: "applied" }]);
+  assert.deepEqual(await liveTodoIds(), ["todo-template"]);
+  assert.equal((await getTodo("todo-template")).recurrence_end_date, "2026-06-16");
 });
 
 test("sync push todo delete supports future scope", async () => {

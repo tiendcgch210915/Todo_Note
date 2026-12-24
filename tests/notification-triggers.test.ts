@@ -24,6 +24,7 @@ const { runNudgeSlots } = await import("../src/services/checklist-run-nudges.js"
 const { localDateTimeToUtc } = await import("../src/utils/time.js");
 const { default: Fastify } = await import("fastify");
 const { default: userAuth } = await import("../src/plugins/user-auth.js");
+const { default: todosRoutes } = await import("../src/routes/api/v1/todos.js");
 const { default: notificationSettingsRoutes } = await import(
   "../src/routes/api/v1/notification-settings.js"
 );
@@ -52,6 +53,7 @@ const app = Fastify();
 before(async () => {
   await applyAllMigrations(turso);
   await app.register(userAuth);
+  await app.register(todosRoutes, { prefix: "/todos" });
   await app.register(notificationSettingsRoutes, { prefix: "/notification-settings" });
   await app.register(internalNotificationRoutes, {
     prefix: "/internal/notifications",
@@ -209,7 +211,7 @@ test("a recurring series: completing creates the next occurrence WITH its own re
   assert.equal((await reminder(next.id))?.status, "pending");
 });
 
-test("deleting a whole recurring series cancels every occurrence's reminder", async () => {
+test("deleting a recurring series from today onward cancels upcoming reminders", async () => {
   const root = await makeTodo({
     title: "Tập thể dục",
     scheduled_date: DATE,
@@ -223,6 +225,37 @@ test("deleting a whole recurring series cancels every occurrence's reminder", as
   await todosService.deleteTodo(USER_ID, next.id, "all");
 
   assert.equal((await reminder(root.id))?.status, "cancelled");
+  assert.equal((await reminder(next.id))?.status, "cancelled");
+});
+
+test("REST today_and_future applies from_date and cancels only removed reminders", async () => {
+  const root = await makeTodo({
+    title: "Recurring reminder",
+    scheduled_date: DATE,
+    time: "06:00",
+    recurrence_type: "daily",
+  });
+  const cutoff = fx.utcDateFromToday(4);
+  const next = await makeTodo({
+    title: root.title,
+    scheduled_date: cutoff,
+    time: "06:00",
+    recurrence_type: "daily",
+    recurrence_template_id: root.id,
+  });
+  const url = `/todos/${root.id}?scope=today_and_future`;
+
+  const missingDate = await app.inject({ method: "DELETE", url, headers: authHeader() });
+  assert.equal(missingDate.statusCode, 400);
+  const response = await app.inject({
+    method: "DELETE",
+    url: `${url}&from_date=${cutoff}`,
+    headers: authHeader(),
+  });
+  assert.equal(response.statusCode, 204);
+  assert.equal((await todosService.getTodoDetail(USER_ID, root.id)).todo.recurrence_end_date, DATE);
+  await assert.rejects(todosService.getTodoDetail(USER_ID, next.id), { code: "not_found" });
+  assert.equal((await reminder(root.id))?.status, "pending");
   assert.equal((await reminder(next.id))?.status, "cancelled");
 });
 

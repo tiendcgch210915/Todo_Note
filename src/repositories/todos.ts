@@ -140,11 +140,12 @@ export const getTodoById = async (id: string): Promise<TodoRow | null> => {
 
 export const getTodoByIdScoped = async (
   id: string,
-  userId: string
+  userId: string,
+  includeDeleted = false
 ): Promise<TodoRow | null> => {
   const res = await turso.execute({
     sql: `SELECT ${TODO_COLUMNS} FROM todos
-          WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
+          WHERE id = ? AND user_id = ? ${includeDeleted ? "" : "AND deleted_at IS NULL"}`,
     args: [id, userId],
   });
   if (res.rows.length === 0) return null;
@@ -566,10 +567,12 @@ export const findRecurringOccurrenceByDate = async (
     sql: `SELECT ${TODO_COLUMNS} FROM todos
           WHERE user_id = ?
             ${includeDeleted ? "" : "AND deleted_at IS NULL"}
+            AND parent_id IS NULL
             AND scheduled_date = ?
-            AND recurrence_type IS NOT NULL
+            AND (recurrence_type IS NOT NULL
+              OR (recurrence_template_id IS NOT NULL AND recurrence_end_date IS NULL))
             AND COALESCE(recurrence_template_id, id) = ?
-          ORDER BY (deleted_at IS NOT NULL) ASC, created_at ASC, id ASC
+          ORDER BY (deleted_at IS NOT NULL), (recurrence_type IS NULL), created_at, id
           LIMIT 1`,
     args: [userId, scheduledDate, recurrenceTemplateId],
   });
@@ -607,7 +610,9 @@ export const createNextRecurringTodo = async (
                 SELECT 1 FROM todos
                 WHERE user_id = ?
                   AND deleted_at IS NULL
-                  AND recurrence_type IS NOT NULL
+                  AND parent_id IS NULL
+                  AND (recurrence_type IS NOT NULL
+                    OR (recurrence_template_id IS NOT NULL AND recurrence_end_date IS NULL))
                   AND COALESCE(recurrence_template_id, id) = ?
                   AND scheduled_date = ?
               )`,
@@ -679,19 +684,21 @@ const SERIES_OCCURRENCE_SQL = `user_id = ?
             AND COALESCE(recurrence_template_id, id) = ?`;
 
 /**
- * Earliest parked (archived) occurrence of the series, whatever its date: the
- * schedule may have moved since it was parked, and the next completion moves it.
+ * Earliest parked successor. It may now have an earlier date if the source was
+ * rescheduled after the successor was created.
  */
 export const findParkedOccurrence = async (
-  userId: string,
+  source: TodoRow,
   recurrenceTemplateId: string
 ): Promise<TodoRow | null> => {
   const res = await turso.execute({
     sql: `SELECT ${TODO_COLUMNS} FROM todos
           WHERE ${SERIES_OCCURRENCE_SQL} AND status = 'archived'
+            AND id <> ? AND scheduled_date IS NOT NULL
+            AND (scheduled_date > ? OR created_at > ?)
           ORDER BY scheduled_date ASC, created_at ASC, id ASC
           LIMIT 1`,
-    args: [userId, recurrenceTemplateId],
+    args: [source.user_id, recurrenceTemplateId, source.id, source.scheduled_date, source.created_at],
   });
   if (res.rows.length === 0) return null;
   return mapRow(res.rows[0] as unknown as Record<string, unknown>);
@@ -749,29 +756,59 @@ export const parkRecurringOccurrence = async (
 };
 
 /**
- * Bring a parked occurrence back as the actionable one, optionally moving it to
- * `scheduledDate` (and `dueAt`) when the series date it was parked for changed.
+ * Make a parked occurrence or legacy projection the next actionable occurrence,
+ * optionally moving it when the schedule changed while it was parked.
  */
-export const reviveRecurringOccurrence = async (
-  id: string,
-  userId: string,
-  move?: { scheduledDate: string; dueAt: string | null }
+export const activateRecurringOccurrence = async (
+  target: TodoRow,
+  source: TodoRow,
+  scheduledDate: string
 ): Promise<TodoRow> => {
-  const sets = ["status = 'open'", "completed_at = NULL", "updated_at = ?"];
-  const args: (string | null)[] = [nowISO()];
-  if (move) {
-    sets.push("scheduled_date = ?", "due_at = ?");
-    args.push(move.scheduledDate, move.dueAt);
-  }
-  args.push(id, userId);
-  await turso.execute({
-    sql: `UPDATE todos SET ${sets.join(", ")}
+  // Canonical parked rows already received any rule edits propagated by the root.
+  const isProjection = target.recurrence_type === null;
+  const ruleAssignments = isProjection
+    ? `, recurrence_type = ?, recurrence_interval = ?, recurrence_days_of_week = ?, recurrence_end_date = ?`
+    : "";
+  const ruleArgs = isProjection
+    ? [source.recurrence_type, source.recurrence_interval, source.recurrence_days_of_week, source.recurrence_end_date]
+    : [];
+  const statements = [{
+    sql: `UPDATE todos SET status = 'open', completed_at = NULL, updated_at = ?,
+            scheduled_date = ?, due_at = ?${ruleAssignments}
           WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-    args,
-  });
-  const row = await getTodoByIdScoped(id, userId);
+    args: [
+      nowISO(), scheduledDate,
+      target.scheduled_date === scheduledDate ? target.due_at : source.due_at,
+      ...ruleArgs, target.id, source.user_id,
+    ],
+  }];
+  if (isProjection) {
+    statements.push({
+      sql: `INSERT OR IGNORE INTO todo_tags (todo_id, tag_id)
+            SELECT ?, tag_id FROM todo_tags WHERE todo_id = ?`,
+      args: [target.id, source.id],
+    });
+  }
+  await turso.batch(statements, "write");
+  const row = await getTodoByIdScoped(target.id, source.user_id);
   if (!row) throw new TodoRepoError("not_found");
   return row;
+};
+
+export const hasRecurrenceStopAfter = async (
+  source: TodoRow,
+  seriesId: string
+): Promise<boolean> => {
+  const result = await turso.execute({
+    sql: `SELECT 1 FROM todos
+          WHERE user_id = ? AND parent_id IS NULL
+            AND (id = ? OR recurrence_template_id = ?)
+            AND recurrence_type IS NULL AND recurrence_end_date IS NOT NULL
+            AND (recurrence_end_date >= ? OR created_at > ?)
+          LIMIT 1`,
+    args: [source.user_id, seriesId, seriesId, source.scheduled_date, source.created_at],
+  });
+  return result.rows.length > 0;
 };
 
 type TodoTreeRow = TodoRow & { depth: number };
@@ -931,40 +968,73 @@ export type DeleteTodoResult = {
   deleted_ids: string[];
 };
 
-export const softDeleteTodoByScope = async (
-  id: string,
+export const listPastSeriesDatesForDeletion = async (
   userId: string,
-  scope: TodoDeleteScope,
+  seriesId: string,
+  fromDate: string,
+  today: string
+): Promise<string[]> => {
+  const result = await turso.execute({
+    sql: `SELECT DISTINCT scheduled_date FROM todos
+          WHERE user_id = ? AND deleted_at IS NULL
+            AND (id = ? OR recurrence_template_id = ?)
+            AND scheduled_date >= ? AND scheduled_date < ?`,
+    args: [userId, seriesId, seriesId, fromDate, today],
+  });
+  return result.rows.map((row) => String(row.scheduled_date));
+};
+
+export const softDeleteSelectedTodoTree = (
+  userId: string,
+  id: string,
   deletedAt = nowISO()
-): Promise<DeleteTodoResult | null> => {
-  const target = await getTodoByIdScoped(id, userId);
-  if (!target) return null;
+): Promise<DeleteTodoResult> =>
+  softDeleteTodoTrees(
+    userId,
+    "SELECT id FROM todos WHERE id = ? AND user_id = ? AND deleted_at IS NULL",
+    [id, userId],
+    deletedAt
+  );
 
-  const isRecurring =
-    target.recurrence_type !== null || target.recurrence_template_id !== null;
-  const seriesId = target.recurrence_template_id ?? target.id;
+export const softDeleteTodoSeriesFromDate = (
+  userId: string,
+  seriesId: string,
+  fromDate: string,
+  deletedAt = nowISO()
+): Promise<DeleteTodoResult> => {
+  const cutoff = addDays(fromDate, -1);
+  // Legacy occurrences can inherit the root's rule even after the root was deleted.
+  return softDeleteTodoTrees(
+    userId,
+    `SELECT id FROM todos
+     WHERE user_id = ? AND deleted_at IS NULL
+       AND (id = ? OR recurrence_template_id = ?)
+       AND scheduled_date >= ?`,
+    [userId, seriesId, seriesId, fromDate],
+    deletedAt,
+    [{
+      sql: `UPDATE todos
+            SET recurrence_end_date = ?, updated_at = ?
+            WHERE user_id = ?
+              AND (id = ? OR (
+                recurrence_template_id = ? AND deleted_at IS NULL
+                AND (scheduled_date IS NULL OR scheduled_date < ?)
+              ))
+              AND recurrence_type IS NOT NULL
+              AND (recurrence_end_date IS NULL OR recurrence_end_date > ?)`,
+      args: [cutoff, deletedAt, userId, seriesId, seriesId, fromDate, cutoff],
+    }]
+  );
+};
 
-  let rootsSql =
-    "SELECT id FROM todos WHERE id = ? AND user_id = ? AND deleted_at IS NULL";
-  let rootsArgs: (string | null)[] = [id, userId];
-  let recurrenceCutoff: string | null = null;
-
-  if (isRecurring && scope === "all") {
-    rootsSql = `SELECT id FROM todos
-                WHERE user_id = ? AND deleted_at IS NULL
-                  AND (id = ? OR recurrence_template_id = ?)`;
-    rootsArgs = [userId, seriesId, seriesId];
-  } else if (isRecurring && scope === "future") {
-    if (!target.scheduled_date) throw new TodoRepoError("bad_input");
-    rootsSql = `SELECT id FROM todos
-                WHERE user_id = ? AND deleted_at IS NULL
-                  AND (id = ? OR recurrence_template_id = ?)
-                  AND scheduled_date >= ?`;
-    rootsArgs = [userId, seriesId, seriesId, target.scheduled_date];
-    recurrenceCutoff = addDays(target.scheduled_date, -1);
-  }
-
-  const treeRes = await turso.execute({
+const softDeleteTodoTrees = async (
+  userId: string,
+  rootsSql: string,
+  rootsArgs: string[],
+  deletedAt: string,
+  statements: { sql: string; args: string[] }[] = []
+): Promise<DeleteTodoResult> => {
+  statements.push({
     sql: `WITH RECURSIVE roots(id) AS (
             ${rootsSql}
           ),
@@ -975,54 +1045,14 @@ export const softDeleteTodoByScope = async (
             INNER JOIN subtree p ON t.parent_id = p.id
             WHERE t.user_id = ? AND t.deleted_at IS NULL
           )
-          SELECT id FROM subtree`,
-    args: [...rootsArgs, userId],
+          UPDATE todos SET deleted_at = ?, updated_at = ?
+          WHERE id IN (SELECT id FROM subtree) AND user_id = ? AND deleted_at IS NULL
+          RETURNING id`,
+    args: [...rootsArgs, userId, deletedAt, deletedAt, userId],
   });
-  const deletedIds = (treeRes.rows as unknown as { id: string }[]).map(
-    (row) => row.id
-  );
-
-  const statements: {
-    sql: string;
-    args: (string | null)[];
-  }[] = [];
-
-  if (recurrenceCutoff !== null && target.scheduled_date !== null) {
-    statements.push({
-      sql: `UPDATE todos
-            SET recurrence_end_date = CASE
-                  WHEN recurrence_end_date IS NULL OR recurrence_end_date > ?
-                    THEN ?
-                  ELSE recurrence_end_date
-                END,
-                updated_at = ?
-            WHERE user_id = ? AND deleted_at IS NULL
-              AND (id = ? OR recurrence_template_id = ?)
-              AND scheduled_date < ?
-              AND recurrence_type IS NOT NULL`,
-      args: [
-        recurrenceCutoff,
-        recurrenceCutoff,
-        deletedAt,
-        userId,
-        seriesId,
-        seriesId,
-        target.scheduled_date,
-      ],
-    });
-  }
-
-  statements.push(
-    ...deletedIds.map((todoId) => ({
-      sql: "UPDATE todos SET deleted_at = ?, updated_at = ? WHERE id = ?",
-      args: [deletedAt, deletedAt, todoId],
-    }))
-  );
-
-  if (statements.length > 0) {
-    await turso.batch(statements, "write");
-  }
-  return { deleted_ids: deletedIds };
+  const results = await turso.batch(statements, "write");
+  const deleted = results[results.length - 1];
+  return { deleted_ids: deleted.rows.map((row) => row.id as string) };
 };
 
 // Overload: userId tùy chọn (admin web không cần truyền)

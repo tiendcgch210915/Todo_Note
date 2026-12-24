@@ -36,7 +36,7 @@ before(async () => {
 });
 after(async () => { await app.close(); turso.close(); });
 
-const request = (method: "GET" | "PATCH", url: string, payload?: object, userId = USER_ID) =>
+const request = (method: "GET" | "PATCH" | "DELETE", url: string, payload?: object, userId = USER_ID) =>
   app.inject({ method, url, payload, headers: { authorization: `Bearer ${signUserToken(app, userId)}` } });
 const createSeries = async (time: string | null, date = today) =>
   (await todos.createTodo(USER_ID, { title: "Recurring todo", scheduled_date: date, time, recurrence_type: "daily" })).todo;
@@ -75,6 +75,33 @@ test("a recurring PATCH asks once, applies nothing before the choice, and restor
   const next = await complete(root.id);
   assert.equal(next.scheduled_date, tomorrow);
   assert.equal(next.time, "08:00");
+});
+
+test("deleting a recurring occurrence uses the series default for the next reminder", async () => {
+  const root = await createSeries("08:00", tomorrow);
+  const override = await request("PATCH", `/todos/${root.id}`, { time: "10:15", time_scope: "this" });
+  assert.equal(override.statusCode, 200);
+  const removed = await request("DELETE", `/todos/${root.id}?scope=this`);
+  assert.equal(removed.statusCode, 204);
+
+  const { rows } = await turso.execute({
+    sql: "SELECT id, scheduled_date, time FROM todos WHERE user_id = ? AND recurrence_template_id = ? AND deleted_at IS NULL",
+    args: [USER_ID, root.id],
+  });
+  assert.equal(rows.length, 1);
+  const [next] = rows;
+  const nextDate = addDays(tomorrow, 1);
+  assert.equal(next.scheduled_date, nextDate);
+  assert.equal(next.time, "08:00");
+
+  const reminders = await turso.execute({
+    sql: "SELECT ref_id, status, run_at FROM notification_jobs WHERE kind = 'todo_reminder' AND ref_id IN (?, ?)",
+    args: [root.id, next.id],
+  });
+  assert.equal(reminders.rows.find((row) => row.ref_id === root.id)?.status, "cancelled");
+  const nextReminder = reminders.rows.find((row) => row.ref_id === next.id);
+  assert.equal(nextReminder?.status, "pending");
+  assert.equal(nextReminder?.run_at, localDateTimeToUtc(nextDate, "08:00", zone).toISOString());
 });
 
 test("all occurrences updates open and parked siblings from a generated occurrence, including their reminder jobs", async () => {

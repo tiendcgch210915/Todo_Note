@@ -13,6 +13,7 @@
  *  - System-template protection (§8 read_only)
  *  - Soft-delete cascade (§6)
  */
+import { z } from "zod";
 import { nowISO } from "../utils/time.js";
 import { fromSyncEntity } from "../sync/sync-serializer.js";
 import type { SyncOp } from "../schemas/api/sync.js";
@@ -62,15 +63,17 @@ const hasOwn = (obj: Record<string, unknown>, key: string): boolean =>
 
 const TODO_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-const todoDeleteScope = (
-  payload: Record<string, unknown>
-): todosRepo.TodoDeleteScope | null => {
-  const raw = payload.delete_scope ?? payload.scope ?? "this";
+const todoDeleteScope = (raw: unknown): todosRepo.TodoDeleteScope | null => {
   if (raw === "this") return "this";
   if (raw === "future" || raw === "this_and_future") return "future";
-  if (raw === "all") return "all";
+  if (raw === "all" || raw === "today_and_future") return "all";
   return null;
 };
+
+const TodoSeriesDeleteSchema = z.object({
+  recurrence_template_id: z.string().min(1),
+  delete_from_date: z.iso.date(),
+});
 
 /**
  * Kiểm tra và chuẩn hóa payload lịch/ghi đè/dấu tay checklist từ sync (cùng quy tắc với REST). Trả
@@ -281,12 +284,33 @@ async function processOp(
     if (!template) return { id, status: "error", error: "invalid_checklist" };
   }
 
+  const rawDeleteScope = payload.delete_scope ?? payload.scope ?? "this";
   const deleteScope =
     type === "todo" && opType === "delete"
-      ? todoDeleteScope(payload)
+      ? todoDeleteScope(rawDeleteScope)
       : "this";
   if (deleteScope === null) {
     return { id, status: "error", error: "bad_input" };
+  }
+
+  let deleteFromDate: string | undefined;
+  if (deleteScope === "all") {
+    // A series operation has its own ID and is independent of occurrence edits.
+    if (rawDeleteScope === "today_and_future" || hasOwn(payload, "recurrence_template_id")) {
+      const parsed = TodoSeriesDeleteSchema.safeParse(payload);
+      if (!parsed.success) return { id, status: "error", error: "bad_input" };
+      await todosService.deleteTodoSeriesFromDate(
+        userId,
+        parsed.data.recurrence_template_id,
+        parsed.data.delete_from_date
+      );
+      return { id, status: "applied" };
+    }
+
+    // Older clients identify the selected occurrence instead of the series.
+    const parsed = z.iso.date().optional().safeParse(payload.delete_from_date);
+    if (!parsed.success) return { id, status: "error", error: "bad_input" };
+    deleteFromDate = parsed.data;
   }
 
   // ── §5.3 Strip server-only fields + convert booleans ─────────────────────
@@ -446,7 +470,9 @@ async function processOp(
   }
 
   // ── §5.2 LWW ─────────────────────────────────────────────────────────────
-  if (entityInfo !== null && entityInfo.updated_at !== null) {
+  // Legacy `all` uses the selected row to resolve the series, so its version
+  // does not decide whether we apply the series operation.
+  if (deleteScope !== "all" && entityInfo !== null && entityInfo.updated_at !== null) {
     const serverUA = entityInfo.updated_at;
     const payloadUA = payload.updated_at as string | undefined;
 
@@ -563,16 +589,15 @@ async function processOp(
   }
 
   if (opType === "delete") {
-    const delAt = (payload.deleted_at as string | undefined) ?? nowISO();
+    const delAt = payload.deleted_at ?? (deleteScope === "all" ? payload.updated_at : undefined) ?? nowISO();
+    if (typeof delAt !== "string") return { id, status: "error", error: "bad_input" };
     if (type === "todo") {
       try {
-        await todosService.deleteTodo(userId, id, deleteScope, delAt);
+        await todosService.deleteTodo(userId, id, deleteScope, delAt, deleteFromDate);
       } catch (e) {
-        if (
-          e instanceof todosService.ServiceError &&
-          e.code === "not_found"
-        ) {
-          return { id, status: "applied" };
+        if (e instanceof todosService.ServiceError) {
+          if (e.code === "not_found") return { id, status: "applied" };
+          if (e.code === "bad_input") return { id, status: "error", error: "bad_input" };
         }
         throw e;
       }

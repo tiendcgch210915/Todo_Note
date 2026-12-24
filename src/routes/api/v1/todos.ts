@@ -125,7 +125,13 @@ export default async function todosRoutes(app: FastifyInstance) {
         .send({ error: "bad_input", issues: parsed.error.issues });
     }
     try {
-      await todos.deleteTodo(req.userId, req.params.id, parsed.data.scope);
+      await todos.deleteTodo(
+        req.userId,
+        req.params.id,
+        parsed.data.scope,
+        undefined,
+        parsed.data.from_date
+      );
       return reply.code(204).send();
     } catch (e) {
       return mapErr(e, reply);

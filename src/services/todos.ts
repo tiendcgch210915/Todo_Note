@@ -157,6 +157,8 @@ const resolveNextSlot = async (
   source: todosRepo.TodoRow
 ): Promise<NextSlot | null> => {
   const templateId = source.recurrence_template_id ?? source.id;
+  if (!source.recurrence_type || !source.scheduled_date) return null;
+  if (await todosRepo.hasRecurrenceStopAfter(source, templateId)) return null;
   let cursor = source;
 
   for (let skipped = 0; skipped < 1_000; skipped += 1) {
@@ -179,59 +181,54 @@ const resolveNextSlot = async (
   return null;
 };
 
-const createNextRecurringTodo = (
+const createNextRecurringTodo = async (
   userId: string,
   source: todosRepo.TodoRow
-): Promise<todosRepo.TodoRow | null> =>
-  withSeriesLock(userId, source.recurrence_template_id ?? source.id, async () => {
-    const slot = await resolveNextSlot(userId, source);
-    if (!slot) return null;
-    const { templateId, scheduledDate, existing } = slot;
+): Promise<todosRepo.TodoRow | null> => {
+  const slot = await resolveNextSlot(userId, source);
+  if (!slot) return null;
+  const { templateId, scheduledDate, existing } = slot;
 
-    let occurrence: todosRepo.TodoRow;
-    if (existing) {
-      // 1. The slot is taken. If it was parked when the previous completion
-      //    was undone, bring it back instead of leaving it hidden.
-      occurrence =
-        existing.status === "archived"
-          ? await todosRepo.reviveRecurringOccurrence(existing.id, userId)
-          : existing;
-    } else if (source.scheduled_date) {
-      const parked = await todosRepo.findParkedOccurrence(userId, templateId);
-      if (parked) {
-        // 2. Parked for another date (the schedule moved since): reuse it.
-        occurrence = await todosRepo.reviveRecurringOccurrence(parked.id, userId, {
-          scheduledDate,
-          dueAt: source.due_at,
-        });
-      } else {
-        // 3. The user already has a live next occurrence somewhere else
-        //    (rescheduled by hand): do not add a second one.
-        const open = await todosRepo.findOpenSuccessor(
-          userId,
-          templateId,
-          source.scheduled_date
-        );
-        occurrence =
-          open ??
-          (await todosRepo.createNextRecurringTodo(
-            source,
-            scheduledDate,
-            templateId
-          ));
-      }
+  let occurrence: todosRepo.TodoRow;
+  if (existing) {
+    // 1. Reuse the slot, activating a parked row or legacy projection in place.
+    occurrence =
+      existing.status === "archived" || existing.recurrence_type === null
+        ? await todosRepo.activateRecurringOccurrence(existing, source, scheduledDate)
+        : existing;
+  } else if (source.scheduled_date) {
+    const parked = await todosRepo.findParkedOccurrence(source, templateId);
+    if (parked) {
+      // 2. Parked for another date (the schedule moved since): reuse it.
+      occurrence = await todosRepo.activateRecurringOccurrence(parked, source, scheduledDate);
     } else {
-      return null;
+      // 3. The user already has a live next occurrence somewhere else
+      //    (rescheduled by hand): do not add a second one.
+      const open = await todosRepo.findOpenSuccessor(
+        userId,
+        templateId,
+        source.scheduled_date
+      );
+      occurrence =
+        open ??
+        (await todosRepo.createNextRecurringTodo(
+          source,
+          scheduledDate,
+          templateId
+        ));
     }
+  } else {
+    return null;
+  }
 
-    await todosRepo.ensureRecurringSubtasksCopied(
-      source.id,
-      occurrence.id,
-      userId
-    );
-    await notificationTriggers.onTodoChanged(userId, occurrence.id);
-    return occurrence;
-  });
+  await todosRepo.ensureRecurringSubtasksCopied(
+    source.id,
+    occurrence.id,
+    userId
+  );
+  await notificationTriggers.onTodoChanged(userId, occurrence.id);
+  return occurrence;
+};
 
 /**
  * Undoing a completion must not leave the occurrence it generated behind: it
@@ -248,7 +245,7 @@ const parkGeneratedNextOccurrence = (
     async () => {
       const slot = await resolveNextSlot(userId, reopened);
       const next = slot?.existing;
-      if (next && next.status === "open" && next.parent_id === null) {
+      if (next?.recurrence_type && next.status === "open") {
         await todosRepo.parkRecurringOccurrence(next.id, userId);
         await notificationTriggers.onTodoChanged(userId, next.id);
       }
@@ -628,33 +625,85 @@ export const updateTodo = async (
   }
 };
 
+const removeTodoSeriesFromDate = async (
+  userId: string,
+  seriesId: string,
+  fromDate: string,
+  deletedAt?: string
+): Promise<void> => {
+  const now = new Date();
+  const today = vietnamToday(now);
+  if (fromDate < today) {
+    const pastDates = await todosRepo.listPastSeriesDatesForDeletion(userId, seriesId, fromDate, today);
+    for (const date of pastDates) await ensurePastTodoDayClosedForMutation(userId, date, now);
+  }
+  const result = await todosRepo.softDeleteTodoSeriesFromDate(
+    userId, seriesId, fromDate, deletedAt
+  );
+  await notificationTriggers.onTodosRemoved(userId, result.deleted_ids);
+};
+
+export const deleteTodoSeriesFromDate = (
+  userId: string,
+  seriesId: string,
+  fromDate: string
+): Promise<void> =>
+  withSeriesLock(userId, seriesId, () =>
+    removeTodoSeriesFromDate(userId, seriesId, fromDate)
+  );
+
 export const deleteTodo = async (
   userId: string,
   id: string,
   scope: todosRepo.TodoDeleteScope = "this",
-  deletedAt?: string
+  deletedAt?: string,
+  fromDate?: string
 ): Promise<void> => {
-  const source = await todosRepo.getTodoByIdScoped(id, userId);
-  if (!source) throw new ServiceError("not_found");
-  await ensureTodoDayClosedForMutation(userId, source);
+  const selected = await todosRepo.getTodoByIdScoped(id, userId, scope === "all");
+  if (!selected) throw new ServiceError("not_found");
+  const seriesId = selected.recurrence_template_id ?? id;
 
   try {
-    const result = await todosRepo.softDeleteTodoByScope(
-      id,
-      userId,
-      scope,
-      deletedAt
-    );
-    if (!result) throw new ServiceError("not_found");
-    await notificationTriggers.onTodosRemoved(userId, result.deleted_ids);
+    await withSeriesLock(userId, seriesId, async () => {
+      const source = await todosRepo.getTodoByIdScoped(id, userId, scope === "all");
+      if (!source) throw new ServiceError("not_found");
+      if (scope === "all") {
+        let cutoff = fromDate;
+        if (cutoff === undefined) {
+          const actionAt = deletedAt === undefined ? new Date() : new Date(deletedAt);
+          if (Number.isNaN(actionAt.getTime())) throw new ServiceError("bad_input");
+          const user = await getUserById(userId);
+          cutoff = localDateOf(actionAt, effectiveTimeZone(user?.timezone));
+        }
+        await removeTodoSeriesFromDate(userId, seriesId, cutoff);
+        return;
+      }
 
-    if (
-      scope === "this" &&
-      (source.recurrence_type !== null ||
-        source.recurrence_template_id !== null)
-    ) {
-      await createNextRecurringTodo(userId, source);
-    }
+      await ensureTodoDayClosedForMutation(userId, source);
+      if (scope === "future" && (source.recurrence_type || source.recurrence_template_id)) {
+        if (!source.scheduled_date) throw new ServiceError("bad_input");
+        await removeTodoSeriesFromDate(userId, seriesId, source.scheduled_date, deletedAt);
+        return;
+      }
+      if (scope === "this" && source.parent_id === null) {
+        let recurrenceSource = source;
+        if (!source.recurrence_type && source.recurrence_template_id && !source.recurrence_end_date) {
+          const template = await todosRepo.getTodoByIdScoped(seriesId, userId, true);
+          if (template?.recurrence_type) {
+            recurrenceSource = {
+              ...source,
+              recurrence_type: template.recurrence_type,
+              recurrence_interval: template.recurrence_interval,
+              recurrence_days_of_week: template.recurrence_days_of_week,
+              recurrence_end_date: template.recurrence_end_date,
+            };
+          }
+        }
+        await createNextRecurringTodo(userId, recurrenceSource);
+      }
+      const result = await todosRepo.softDeleteSelectedTodoTree(userId, id, deletedAt);
+      await notificationTriggers.onTodosRemoved(userId, result.deleted_ids);
+    });
   } catch (e) {
     return wrapRepo(e);
   }
@@ -678,7 +727,16 @@ export const completeTodo = async (
   const { todo, completedNow } = result;
   const next_recurring_todo =
     completedNow && todo.recurrence_type
-      ? await createNextRecurringTodo(userId, todo)
+      ? await withSeriesLock(
+          userId,
+          todo.recurrence_template_id ?? id,
+          async () => {
+            const current = await todosRepo.getTodoByIdScoped(id, userId);
+            return current?.status === "done"
+              ? createNextRecurringTodo(userId, current)
+              : null;
+          }
+        )
       : null;
   if (completedNow) {
     await autoLogHabitForCompletedTodo(userId, todo);
