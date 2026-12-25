@@ -2,6 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import {
   CreateTodoSchema,
   UpdateTodoSchema,
+  SplitTodoSchema,
   ListTodosQuerySchema,
   CompleteTodoSchema,
   DeleteTodoQuerySchema,
@@ -34,6 +35,9 @@ const mapErr = (e: unknown, reply: FastifyReply): FastifyReply => {
     }
     if (e.code === "duplicate") return reply.code(409).send({ error: "duplicate" });
     if (e.code === "cycle") return reply.code(409).send({ error: "cycle" });
+    if (e.code === "not_subtask" || e.code === "split_conflict") {
+      return reply.code(409).send({ error: e.code });
+    }
     if (e.code === "invalid_parent")
       return reply.code(400).send({ error: "invalid_parent" });
     if (e.code === "invalid_trigger")
@@ -115,6 +119,26 @@ export default async function todosRoutes(app: FastifyInstance) {
     try {
       const todo = await todos.updateTodo(req.userId, req.params.id, parsed.data);
       return { todo };
+    } catch (e) {
+      return mapErr(e, reply);
+    }
+  });
+
+  app.get<{ Params: { id: string } }>("/:id/split", async (req, reply) => {
+    try {
+      return await todos.getTodoSplitPreview(req.userId, req.params.id);
+    } catch (e) {
+      return mapErr(e, reply);
+    }
+  });
+
+  app.post<{ Params: { id: string } }>("/:id/split", async (req, reply) => {
+    const parsed = SplitTodoSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "bad_input", issues: parsed.error.issues });
+    }
+    try {
+      return await todos.splitTodo(req.userId, req.params.id, parsed.data);
     } catch (e) {
       return mapErr(e, reply);
     }

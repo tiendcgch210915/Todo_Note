@@ -1,6 +1,7 @@
 import * as todosRepo from "../repositories/todos.js";
 import * as tagsRepo from "../repositories/tags.js";
 import { getUserById } from "../repositories/users.js";
+import { newId } from "../utils/id.js";
 import {
   firstRuleDateOnOrAfter,
   nextRecurrenceDateAfter,
@@ -21,6 +22,8 @@ import { pushLogger } from "./push-logger.js";
 import type {
   CreateTodoInput,
   UpdateTodoInput,
+  SplitTodoInput,
+  SplitSubtaskInput,
   CompleteTodoInput,
   ToggleFrogInput,
   ClassifyEisenhowerInput,
@@ -44,6 +47,8 @@ export class ServiceError extends Error {
       | "reminder_changed"
       | "cycle"
       | "duplicate"
+      | "not_subtask"
+      | "split_conflict"
   ) {
     super(code);
   }
@@ -544,6 +549,34 @@ export const getTodoDetail = async (
   return detail;
 };
 
+const prepareFrogEdit = (todoPatch: todosRepo.UpdateTodoPatch, before: todosRepo.TodoRow): string | null => {
+  const hasScheduledDate = hasOwn(todoPatch, "scheduled_date");
+  const hasFrogDate = hasOwn(todoPatch, "frog_date");
+  const isSelectingFrog = todoPatch.is_frog === true;
+  const staysFrog = before.is_frog === 1 && todoPatch.is_frog !== false;
+  const clearFrogBecauseDateRemoved =
+    staysFrog && hasScheduledDate && todoPatch.scheduled_date === null && !hasFrogDate;
+  const shouldResolveFrogDate = isSelectingFrog || (staysFrog && (hasScheduledDate || hasFrogDate));
+  const frogDate = shouldResolveFrogDate && !clearFrogBecauseDateRemoved
+    ? resolveFrogDate(todoPatch, before)
+    : null;
+
+  if (clearFrogBecauseDateRemoved) {
+    todoPatch.is_frog = false;
+    todoPatch.frog_date = null;
+  } else if (shouldResolveFrogDate) {
+    if (!frogDate) throw new ServiceError("bad_input");
+    todoPatch.frog_date = frogDate;
+  } else if (todoPatch.is_frog === false && todoPatch.frog_date === undefined) {
+    todoPatch.frog_date = null;
+  }
+  if (!clearFrogBecauseDateRemoved && (isSelectingFrog || staysFrog)) {
+    todoPatch.is_important = true;
+    todoPatch.is_urgent = true;
+  }
+  return frogDate;
+};
+
 export const updateTodo = async (
   userId: string,
   id: string,
@@ -564,50 +597,14 @@ export const updateTodo = async (
       );
     }
 
-    const hasScheduledDate = hasOwn(todoPatch, "scheduled_date");
-    const hasFrogDate = hasOwn(todoPatch, "frog_date");
-    const isSelectingFrog = todoPatch.is_frog === true;
-    const staysFrog = before.is_frog === 1 && todoPatch.is_frog !== false;
-    const clearFrogBecauseDateRemoved =
-      staysFrog &&
-      hasScheduledDate &&
-      todoPatch.scheduled_date === null &&
-      !hasFrogDate;
-    const shouldResolveFrogDate =
-      isSelectingFrog || (staysFrog && (hasScheduledDate || hasFrogDate));
-    const frogDate =
-      shouldResolveFrogDate && !clearFrogBecauseDateRemoved
-        ? resolveFrogDate(
-            {
-              frog_date: todoPatch.frog_date,
-              scheduled_date: todoPatch.scheduled_date,
-            },
-            before
-          )
-        : null;
-    if (shouldResolveFrogDate && !clearFrogBecauseDateRemoved && !frogDate) {
-      throw new ServiceError("bad_input");
-    }
-    if (clearFrogBecauseDateRemoved) {
-      todoPatch.is_frog = false;
-      todoPatch.frog_date = null;
-    } else if (shouldResolveFrogDate) {
-      todoPatch.frog_date = frogDate;
-    } else if (todoPatch.is_frog === false && todoPatch.frog_date === undefined) {
-      todoPatch.frog_date = null;
-    }
-    if (!clearFrogBecauseDateRemoved && (isSelectingFrog || staysFrog)) {
-      todoPatch.is_important = true;
-      todoPatch.is_urgent = true;
-    }
-
+    const frogDate = prepareFrogEdit(todoPatch, before);
     const saved = await todosRepo.updateTodoAndSeriesTime(id, userId, todoPatch, timeEdit, reminderBefore);
     let row = saved.todo;
     if (!row) throw new ServiceError(reminderBefore ? "reminder_changed" : "not_found");
     for (const siblingId of saved.siblingIds) {
       await notificationTriggers.onTodoChanged(userId, siblingId);
     }
-    if (shouldResolveFrogDate && !clearFrogBecauseDateRemoved && frogDate) {
+    if (frogDate) {
       row = await todosRepo.setSingleFrogForDay(id, userId, frogDate);
       if (!row) throw new ServiceError("not_found");
     }
@@ -629,6 +626,108 @@ export const updateTodo = async (
   } catch (e) {
     return wrapRepo(e);
   }
+};
+
+type TodoSubtaskTree = todosRepo.TodoRow & { subtasks: TodoSubtaskTree[] };
+type TodoSplitDetail = Omit<todosRepo.TodoWithRelations, "subtasks"> & { subtasks: TodoSubtaskTree[] };
+
+const getSplitDetail = async (userId: string, id: string, preview = false): Promise<TodoSplitDetail> => {
+  const detail = await getTodoDetail(userId, id);
+  if (preview && detail.todo.parent_id === null) throw new ServiceError("not_subtask");
+  const descendants = await todosRepo.listTodoDescendants(id, userId);
+  const nodes = new Map(descendants.map((todo): [string, TodoSubtaskTree] => [todo.id, { ...todo, subtasks: [] }]));
+  const roots: TodoSubtaskTree[] = [];
+  for (const node of nodes.values()) {
+    if (node.parent_id === id) roots.push(node);
+    else if (node.parent_id !== null) nodes.get(node.parent_id)?.subtasks.push(node);
+  }
+  return { ...detail, subtasks: roots };
+};
+
+export const getTodoSplitPreview = (userId: string, id: string): Promise<TodoSplitDetail> =>
+  getSplitDetail(userId, id, true);
+
+const planSplitSubtasks = (id: string, input: SplitSubtaskInput[], before: todosRepo.TodoRow[]) => {
+  const children = new Map<string, todosRepo.TodoRow[]>();
+  for (const row of before) {
+    if (row.parent_id === null) continue;
+    const siblings = children.get(row.parent_id) ?? [];
+    siblings.push(row);
+    children.set(row.parent_id, siblings);
+  }
+  const edits: todosRepo.SplitSubtaskWrite[] = [];
+  const additions: todosRepo.SplitSubtaskWrite[] = [];
+  const plan = (parentId: string, draft: SplitSubtaskInput[]) => {
+    if (draft.length === 0) return;
+    const remaining = new Map((children.get(parentId) ?? []).map((row) => [row.id, row]));
+    let position = 0;
+    for (const entry of draft) {
+      let childId: string;
+      if (entry.id !== undefined) {
+        const existing = remaining.get(entry.id);
+        if (!existing) throw new ServiceError("bad_input");
+        remaining.delete(entry.id);
+        childId = existing.id;
+        const title = entry.title ?? existing.title;
+        const description = entry.description === undefined ? existing.description : entry.description;
+        if (title !== existing.title || description !== existing.description || position !== existing.position) {
+          edits.push({ id: childId, parent_id: parentId, title, description, position });
+        }
+      } else {
+        if (entry.title === undefined) throw new ServiceError("bad_input");
+        childId = newId();
+        additions.push({ id: childId, parent_id: parentId, title: entry.title, description: entry.description ?? null, position });
+      }
+      position += 1;
+      if (entry.subtasks) plan(childId, entry.subtasks);
+    }
+    for (const row of remaining.values()) {
+      if (row.position !== position) {
+        edits.push({ id: row.id, parent_id: parentId, title: row.title, description: row.description, position });
+      }
+      position += 1;
+    }
+  };
+  plan(id, input);
+  return { before, edits, additions };
+};
+
+export const splitTodo = async (userId: string, id: string, input: SplitTodoInput): Promise<TodoSplitDetail> => {
+  const before = await todosRepo.getTodoByIdScoped(id, userId);
+  if (!before) throw new ServiceError("not_found");
+  if (before.parent_id === null) throw new ServiceError("not_subtask");
+
+  const { subtasks, tags, tag_ids, ...fields } = input;
+  const patch: todosRepo.UpdateTodoPatch = { ...fields, parent_id: null, recurrence_template_id: null };
+  if (patch.scheduled_date === null && patch.time === undefined) patch.time = null;
+  if (patch.recurrence_type === null) {
+    patch.recurrence_interval = null;
+    patch.recurrence_days_of_week = null;
+    patch.recurrence_end_date = null;
+  } else if (patch.recurrence_type && patch.recurrence_interval === undefined && before.recurrence_interval === null) {
+    patch.recurrence_interval = 1;
+  }
+  if (prepareFrogEdit(patch, before)) patch.is_frog = true;
+
+  const subtaskEdits = subtasks?.length
+    ? planSplitSubtasks(id, subtasks, await todosRepo.listTodoDescendants(id, userId))
+    : undefined;
+  const tagChanges = tags !== undefined || tag_ids !== undefined
+    ? { ids: [...new Set(tag_ids)], names: tags ?? [] }
+    : undefined;
+  for (const tagId of tagChanges?.ids ?? []) {
+    if (!await tagsRepo.getTagById(tagId, userId)) throw new ServiceError("not_found");
+  }
+
+  await ensureTodoDayClosedForMutation(userId, before);
+  if (patch.scheduled_date !== undefined) await ensurePastTodoDayClosedForMutation(userId, patch.scheduled_date);
+  try {
+    await todosRepo.splitTodo(before, patch, subtaskEdits, tagChanges);
+  } catch (error) {
+    return wrapRepo(error);
+  }
+  await notificationTriggers.onTodoChanged(userId, id);
+  return getSplitDetail(userId, id);
 };
 
 export const snoozeTodo = async (userId: string, id: string, minutes: number, now = new Date()) => {
