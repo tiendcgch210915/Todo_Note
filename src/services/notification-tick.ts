@@ -517,6 +517,7 @@ const processClaimed = async (
     }
 
     const fcmStartedAt = performance.now();
+    const type = DATA_TYPE[claimed.kind];
     const result = await notifyUser(
       claimed.user_id,
       {
@@ -524,7 +525,7 @@ const processClaimed = async (
         body: prepared.text.body,
         data: {
           ...prepared.data,
-          type: DATA_TYPE[claimed.kind],
+          type,
           id: prepared.id,
           date: prepared.date,
         },
@@ -535,6 +536,8 @@ const processClaimed = async (
         channelId: CHANNEL_ID[claimed.kind],
         tag: prepared.tag,
         ttlMs: TTL_MS[claimed.kind],
+        // Timer-end cards share the same tray card as reminders.
+        localTodoCard: type === "todo" || type === "todo_timer_end",
       }
     );
 

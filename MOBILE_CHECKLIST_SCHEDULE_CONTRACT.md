@@ -359,7 +359,7 @@ Other copy changed in the same release:
 
 ## Notification tags (one card per task)
 
-Every push the job system sends carries a **tag** twice: as `android.notification.tag` and as `data.tag`. Android replaces a notification that has the same tag as one already in the tray, so a user who was away comes back to one up-to-date card per topic instead of a pile of repeats.
+Each push carries a `data.tag`. System-rendered pushes also set `android.notification.tag`. The app uses the same tag and a stable Android notification ID when it renders a card so the next push replaces the previous one.
 
 | Tag | Used by | Effect |
 | --- | --- | --- |
@@ -370,10 +370,17 @@ Every push the job system sends carries a **tag** twice: as `android.notificatio
 
 What the app has to do:
 
-- **Background / app closed:** nothing. The system shows the notification and applies `android.notification.tag` by itself.
-- **Foreground:** FCM does not show anything while the app is open; if the app displays its own local notification, give it **`data.tag` as its tag** (and a fixed id, for example 0) so it replaces in the same way. Old servers sent no `tag`: fall back to the current behaviour when `data.tag` is missing.
-- **Clearing:** the server cannot delete a notification already on the device, and replacing is the only thing it does. A card therefore stays until it is replaced or swiped away, even if the todo was completed meanwhile. To tidy that up, cancel by tag when the app opens or syncs and sees the task is done or deleted. Expected to work with `NotificationManager.cancel(tag, 0)` (the FCM SDK posts with id 0) or `flutter_local_notifications` `cancel(0, tag: ...)`; confirm on a real device, the server side of this has not been exercised against one.
+- Android displays system-rendered messages in the background. The foreground handler posts them with `data.tag` and ID 0. See “Snooze a todo's reminder” for app-rendered Todo cards.
+- Cancel by tag and notification ID when a todo is completed, deleted, or rescheduled. For a Todo tag, cancel both ID 0 and the app's ID derived from the tag.
 - `tag` is a plain string, at most 128 characters; treat it as opaque.
+
+### Snooze a todo's reminder
+
+`POST /api/v1/todos/:id/snooze` requires a user JWT and accepts `{"minutes": 15}`. The Android picker offers 5, 15, 30, 60 minutes and custom integers from 1 to 1440. Pass the occurrence ID from `data.id`.
+
+Snooze moves an open or in-progress top-level Todo with a scheduled date and time. The server adds the delay to the later of the scheduled time and the current minute in the user's notification timezone. If a repeated local time resolves to an earlier instant, the server uses the first schedulable minute at or after the target. It updates the date across midnight and preserves the recurring series default. The reminder queue and stale-card handling use the updated date and time. On success the API returns `{todo, minutes, remind_at, previous: {scheduled_date, time}}`. Errors include `400 bad_input`, `404 not_found`, and `409 todo_completed | no_reminder | duplicate | reminder_changed`.
+
+Migration `0031_device_local_todo_cards.sql` enables per-device rollout. Updated Android clients send `localTodoCards: true` during `POST /api/v1/devices`. They receive high-priority data-only Todo cards with `render: "todo_card_v1"`, `user_id`, `title`, and `body` alongside the existing routing data. Render the card for the matching signed-in account in foreground and background. Add **Hoãn** to `type: "todo"` cards and use the same tag-derived ID for `todo_timer_end` so it can replace the reminder card. Older device registrations continue receiving system-rendered pushes.
 
 ### Removing a card when the todo's time or date changes (`type: "dismiss"`)
 

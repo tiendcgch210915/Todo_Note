@@ -368,6 +368,36 @@ export type SeriesTimeEdit = {
   time: string | null;
 };
 
+type ReminderUpdateCondition = { sql: string; args: (string | null)[] };
+
+const reminderUpdateCondition = (
+  before: TodoRow,
+  newDate: string | null | undefined
+): ReminderUpdateCondition => {
+  const args = [
+    before.updated_at, before.status, before.time, before.scheduled_date,
+    before.recurrence_type, before.recurrence_template_id,
+  ];
+  const unchanged = ` AND updated_at = ? AND status = ? AND time = ? AND scheduled_date = ?
+    AND parent_id IS NULL AND recurrence_type IS ? AND recurrence_template_id IS ?`;
+  if (!newDate || newDate === before.scheduled_date ||
+      (!before.recurrence_type && !before.recurrence_template_id)) {
+    return { sql: unchanged, args };
+  }
+  return {
+    sql: `${unchanged} AND NOT EXISTS (
+      SELECT 1 FROM todos sibling
+      WHERE sibling.user_id = todos.user_id AND sibling.id <> todos.id
+        AND sibling.deleted_at IS NULL AND sibling.parent_id IS NULL
+        AND (sibling.recurrence_type IS NOT NULL
+          OR (sibling.recurrence_template_id IS NOT NULL AND sibling.recurrence_end_date IS NULL))
+        AND COALESCE(sibling.recurrence_template_id, sibling.id) = ?
+        AND sibling.scheduled_date = ?
+    )`,
+    args: [...args, before.recurrence_template_id ?? before.id, newDate],
+  };
+};
+
 export const listPastSeriesDatesForTimeEdit = async (
   userId: string,
   seriesId: string,
@@ -389,7 +419,8 @@ export const writeTodoUpdate = async (
   userId: string,
   statement: InStatement,
   updatedAt: string,
-  edit?: SeriesTimeEdit
+  edit?: SeriesTimeEdit,
+  condition?: ReminderUpdateCondition
 ): Promise<{ result: ResultSet; siblingIds: string[] }> => {
   if (!edit) return { result: await turso.execute(statement), siblingIds: [] };
 
@@ -398,9 +429,12 @@ export const writeTodoUpdate = async (
     sql: `INSERT INTO todo_series_reminder_times (user_id, series_id, time)
           SELECT user_id, COALESCE(recurrence_template_id, id), ${edit.scope === "this" ? "time" : "?"}
           FROM todos WHERE id = ? AND user_id = ? AND COALESCE(recurrence_template_id, id) = ?
-            AND deleted_at IS NULL AND parent_id IS NULL
+            AND deleted_at IS NULL AND parent_id IS NULL${condition?.sql ?? ""}
           ON CONFLICT(user_id, series_id) ${edit.scope === "this" ? "DO NOTHING" : "DO UPDATE SET time = excluded.time"}`,
-    args: edit.scope === "this" ? seriesArgs : [edit.time, ...seriesArgs],
+    args: [
+      ...(edit.scope === "this" ? seriesArgs : [edit.time, ...seriesArgs]),
+      ...(condition?.args ?? []),
+    ],
   }, statement];
 
   if (edit.scope === "all") {
@@ -418,7 +452,8 @@ export const writeTodoUpdate = async (
     // When a single request moves the date and explicitly chooses a time, that
     // choice wins over the date-change trigger, even if it matches the old time.
     statements.push({
-      sql: "UPDATE todos SET time = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND time IS NOT ?",
+      sql: `UPDATE todos SET time = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL AND time IS NOT ?
+            ${condition ? "AND changes() > 0" : ""}`,
       args: [edit.time, id, userId, edit.time],
     });
   }
@@ -430,7 +465,8 @@ export const updateTodoAndSeriesTime = async (
   id: string,
   userId: string,
   patch: UpdateTodoPatch,
-  edit?: SeriesTimeEdit
+  edit?: SeriesTimeEdit,
+  reminderBefore?: TodoRow
 ): Promise<{ todo: TodoRow | null; siblingIds: string[] }> => {
   const current = await getTodoByIdScoped(id, userId);
   if (!current) return { todo: null, siblingIds: [] };
@@ -497,15 +533,16 @@ export const updateTodoAndSeriesTime = async (
   if (sets.length === 0) return { todo: current, siblingIds: [] };
 
   const updatedAt = nowISO();
+  const condition = reminderBefore && reminderUpdateCondition(reminderBefore, patch.scheduled_date);
   sets.push("updated_at = ?");
   args.push(updatedAt);
   args.push(id, userId);
 
   const { result, siblingIds } = await writeTodoUpdate(id, userId, {
     sql: `UPDATE todos SET ${sets.join(", ")}
-          WHERE id = ? AND user_id = ? AND deleted_at IS NULL`,
-    args,
-  }, updatedAt, edit);
+          WHERE id = ? AND user_id = ? AND deleted_at IS NULL${condition?.sql ?? ""}`,
+    args: [...args, ...(condition?.args ?? [])],
+  }, updatedAt, edit, condition);
   const todo = result.rowsAffected ? await getTodoByIdScoped(id, userId) : null;
   return { todo, siblingIds };
 };

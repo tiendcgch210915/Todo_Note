@@ -7,7 +7,9 @@ import {
   ruleAllowsDate,
   type RecurrenceRule,
 } from "../utils/recurrence.js";
-import { addDays, dayDiff, effectiveTimeZone, localDateOf } from "../utils/time.js";
+import {
+  addDays, dayDiff, effectiveTimeZone, getLocalNowParts, HHMM_RE, localDateOf, localDateTimeToUtc,
+} from "../utils/time.js";
 import { autoLogHabitForCompletedTodo } from "./todo-habit-logs.js";
 import {
   ensurePastTodoDayClosedForMutation,
@@ -37,6 +39,9 @@ export class ServiceError extends Error {
       | "invalid_habit"
       | "bad_input"
       | "time_scope_required"
+      | "todo_completed"
+      | "no_reminder"
+      | "reminder_changed"
       | "cycle"
       | "duplicate"
   ) {
@@ -542,12 +547,13 @@ export const getTodoDetail = async (
 export const updateTodo = async (
   userId: string,
   id: string,
-  patch: UpdateTodoInput
+  patch: UpdateTodoInput,
+  reminderBefore?: todosRepo.TodoRow
 ): Promise<todosRepo.TodoWithTags> => {
   const { tags, tag_ids, time_scope, ...todoPatch } = patch;
   const shouldReplaceTags = tags !== undefined || tag_ids !== undefined;
   try {
-    const before = await todosRepo.getTodoByIdScoped(id, userId);
+    const before = reminderBefore ?? await todosRepo.getTodoByIdScoped(id, userId);
     if (!before) throw new ServiceError("not_found");
     const timeEdit = await prepareSeriesTimeEdit(before, { ...todoPatch, time_scope });
     await ensureTodoDayClosedForMutation(userId, before);
@@ -595,9 +601,9 @@ export const updateTodo = async (
       todoPatch.is_urgent = true;
     }
 
-    const saved = await todosRepo.updateTodoAndSeriesTime(id, userId, todoPatch, timeEdit);
+    const saved = await todosRepo.updateTodoAndSeriesTime(id, userId, todoPatch, timeEdit, reminderBefore);
     let row = saved.todo;
-    if (!row) throw new ServiceError("not_found");
+    if (!row) throw new ServiceError(reminderBefore ? "reminder_changed" : "not_found");
     for (const siblingId of saved.siblingIds) {
       await notificationTriggers.onTodoChanged(userId, siblingId);
     }
@@ -622,6 +628,54 @@ export const updateTodo = async (
     return withTags;
   } catch (e) {
     return wrapRepo(e);
+  }
+};
+
+export const snoozeTodo = async (userId: string, id: string, minutes: number, now = new Date()) => {
+  const before = await todosRepo.getTodoByIdScoped(id, userId);
+  if (!before) throw new ServiceError("not_found");
+  if (before.status === "done" || before.status === "archived") throw new ServiceError("todo_completed");
+  if (before.parent_id || !before.scheduled_date || !before.time || !HHMM_RE.test(before.time)) {
+    throw new ServiceError("no_reminder");
+  }
+  const previous = { scheduled_date: before.scheduled_date, time: before.time };
+  const user = await getUserById(userId);
+  const timezone = effectiveTimeZone(user?.timezone);
+  const minuteMs = 60_000;
+  const scheduled = localDateTimeToUtc(previous.scheduled_date, previous.time, timezone);
+  if (!Number.isFinite(scheduled.getTime())) throw new ServiceError("no_reminder");
+  const currentMinute = Math.floor(now.getTime() / minuteMs) * minuteMs;
+  let target = Math.max(scheduled.getTime(), currentMinute) + minutes * minuteMs;
+  let local = getLocalNowParts(timezone, new Date(target));
+  let remindAt = localDateTimeToUtc(local.date, local.hhmm, timezone);
+  // A repeated wall time can resolve to the earlier hour. Use the first
+  // schedulable minute at or after the requested delay.
+  while (remindAt.getTime() < target) {
+    target += minuteMs;
+    local = getLocalNowParts(timezone, new Date(target));
+    remindAt = localDateTimeToUtc(local.date, local.hhmm, timezone);
+  }
+  const dateChanged = local.date !== previous.scheduled_date;
+  const isRecurring = before.recurrence_type || before.recurrence_template_id;
+  const assertDateFree = async () => {
+    if (!dateChanged || !isRecurring) return;
+    const existing = await todosRepo.findRecurringOccurrenceByDate(
+      userId, before.recurrence_template_id ?? id, local.date
+    );
+    if (existing && existing.id !== id) throw new ServiceError("duplicate");
+  };
+  await assertDateFree();
+
+  try {
+    const todo = await updateTodo(userId, id, {
+      ...(dateChanged ? { scheduled_date: local.date } : {}),
+      time: local.hhmm,
+      time_scope: "this",
+    }, before);
+    return { todo, minutes, remind_at: remindAt.toISOString(), previous };
+  } catch (error) {
+    if (error instanceof ServiceError && error.code === "reminder_changed") await assertDateFree();
+    throw error;
   }
 };
 

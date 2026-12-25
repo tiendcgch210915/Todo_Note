@@ -55,6 +55,10 @@ export const UpdateTodoSchema = CreateTodoSchema.partial().extend({
 });
 export type UpdateTodoInput = z.infer<typeof UpdateTodoSchema>;
 
+export const SnoozeTodoSchema = z.object({
+  minutes: z.number().int().min(1).max(1440),
+});
+
 export const ListTodosQuerySchema = z.object({
   cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),

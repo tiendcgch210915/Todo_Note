@@ -11,6 +11,7 @@ import {
   AttachTagSchema,
   ReplaceTodoTagsSchema,
   TodoTimerSchema,
+  SnoozeTodoSchema,
 } from "../../../schemas/api/todos.js";
 import * as todos from "../../../services/todos.js";
 import {
@@ -28,6 +29,9 @@ const mapErr = (e: unknown, reply: FastifyReply): FastifyReply => {
   }
   if (e instanceof todos.ServiceError) {
     if (e.code === "not_found") return reply.code(404).send({ error: "not_found" });
+    if (e.code === "todo_completed" || e.code === "no_reminder" || e.code === "reminder_changed") {
+      return reply.code(409).send({ error: e.code });
+    }
     if (e.code === "duplicate") return reply.code(409).send({ error: "duplicate" });
     if (e.code === "cycle") return reply.code(409).send({ error: "cycle" });
     if (e.code === "invalid_parent")
@@ -293,6 +297,18 @@ export default async function todosRoutes(app: FastifyInstance) {
           return reply.code(409).send({ error: "todo_completed" });
       }
       throw e;
+    }
+  });
+
+  app.post<{ Params: { id: string } }>("/:id/snooze", async (req, reply) => {
+    const parsed = SnoozeTodoSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: "bad_input", issues: parsed.error.issues });
+    }
+    try {
+      return await todos.snoozeTodo(req.userId, req.params.id, parsed.data.minutes);
+    } catch (e) {
+      return mapErr(e, reply);
     }
   });
 

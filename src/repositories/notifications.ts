@@ -11,6 +11,7 @@ export type UserDeviceRow = {
   registration_id: string;
   kind: DeviceKind;
   platform: DevicePlatform;
+  local_todo_cards: boolean;
   last_seen_at: string;
   created_at: string;
   updated_at: string;
@@ -21,10 +22,11 @@ export type DeviceTarget = {
   id: string;
   registration_id: string;
   kind: DeviceKind;
+  local_todo_cards: boolean;
 };
 
 const DEVICE_COLUMNS =
-  "id, user_id, registration_id, kind, platform, last_seen_at, created_at, updated_at";
+  "id, user_id, registration_id, kind, platform, local_todo_cards, last_seen_at, created_at, updated_at";
 
 const DELETE_BATCH_SIZE = 500;
 
@@ -34,6 +36,7 @@ const mapDeviceRow = (row: Record<string, unknown>): UserDeviceRow => ({
   registration_id: row.registration_id as string,
   kind: row.kind as DeviceKind,
   platform: row.platform as DevicePlatform,
+  local_todo_cards: Number(row.local_todo_cards) === 1,
   last_seen_at: row.last_seen_at as string,
   created_at: row.created_at as string,
   updated_at: row.updated_at as string,
@@ -103,11 +106,13 @@ export const upsertUserDevice = async (
     registrationId: string;
     kind: DeviceKind;
     platform: DevicePlatform;
+    localTodoCards?: boolean;
     previousRegistrationId?: string | null;
   }
 ): Promise<UserDeviceRow> => {
   const id = newId();
   const now = nowISO();
+  const localTodoCards = input.localTodoCards ? 1 : 0;
 
   await turso.batch(
     [
@@ -135,13 +140,14 @@ export const upsertUserDevice = async (
         if (!currentRow) {
           await turso.execute({
             sql: `UPDATE user_devices
-                  SET registration_id = ?, kind = ?, platform = ?,
+                  SET registration_id = ?, kind = ?, platform = ?, local_todo_cards = ?,
                       last_seen_at = ?, updated_at = ?
                   WHERE id = ? AND user_id = ?`,
             args: [
               input.registrationId,
               input.kind,
               input.platform,
+              localTodoCards,
               now,
               now,
               previousRow.id,
@@ -178,11 +184,12 @@ export const upsertUserDevice = async (
 
   await turso.execute({
     sql: `INSERT INTO user_devices
-          (id, user_id, registration_id, kind, platform, last_seen_at, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          (id, user_id, registration_id, kind, platform, local_todo_cards, last_seen_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(user_id, registration_id)
           DO UPDATE SET kind = excluded.kind,
                         platform = excluded.platform,
+                        local_todo_cards = excluded.local_todo_cards,
                         last_seen_at = excluded.last_seen_at,
                         updated_at = excluded.updated_at`,
     args: [
@@ -191,6 +198,7 @@ export const upsertUserDevice = async (
       input.registrationId,
       input.kind,
       input.platform,
+      localTodoCards,
       now,
       now,
       now,
@@ -229,7 +237,7 @@ export const listDevicesByUser = async (
   userId: string
 ): Promise<DeviceTarget[]> => {
   const res = await turso.execute({
-    sql: `SELECT id, registration_id, kind
+    sql: `SELECT id, registration_id, kind, local_todo_cards
           FROM user_devices
           WHERE user_id = ?
           ORDER BY last_seen_at DESC, id ASC`,
@@ -239,6 +247,7 @@ export const listDevicesByUser = async (
     id: row.id as string,
     registration_id: row.registration_id as string,
     kind: row.kind as DeviceKind,
+    local_todo_cards: Number(row.local_todo_cards) === 1,
   }));
 };
 

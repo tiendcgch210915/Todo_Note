@@ -16,6 +16,7 @@ const firebase = await import("../src/services/firebase.js");
 const { runTick } = await import("../src/services/notification-tick.js");
 const planner = await import("../src/services/notification-planner.js");
 const jobsRepo = await import("../src/repositories/notification-jobs.js");
+const { registerDevice } = await import("../src/services/notifications.js");
 const { LATENESS_MS, NOTIFICATION_KINDS } = await import(
   "../src/config/notification-policy.js"
 );
@@ -183,6 +184,31 @@ test("todo reminder is sent when the todo is still open and the time still match
   assert.equal(message.android?.ttl, 3_600_000);
   assert.equal(message.android?.notification?.channelId, "todo_reminders");
   assert.equal(message.android?.notification?.tag, "todo:todo-1");
+});
+
+test("a Todo reminder is app-rendered only on devices that advertise support", async () => {
+  await seedReminder();
+  await registerDevice(USER_ID, {
+    registrationId: "reg-local",
+    platform: "android",
+    kind: "token",
+    localTodoCards: true,
+  });
+  await tick(AFTER_REMINDER);
+  const reminders = fake.messages.filter((message) => message.data?.type === "todo");
+  assert.equal(reminders.length, 2);
+  const local = reminders.find((message) => message.data?.render === "todo_card_v1");
+  assert.ok(local);
+  assert.equal(local.notification, undefined);
+  assert.equal(local.android?.notification, undefined);
+  assert.equal(local.android?.priority, "high");
+  assert.equal(local.data?.title, "Uống nước");
+  assert.equal(local.data?.body, "Đến giờ thực hiện");
+  assert.equal(local.data?.tag, "todo:todo-1");
+  assert.equal(local.data?.user_id, USER_ID);
+  const legacy = reminders.find((message) => message.notification !== undefined);
+  assert.equal(legacy?.android?.notification?.tag, "todo:todo-1");
+  assert.equal(legacy?.data?.render, undefined);
 });
 
 test("an occurrence of a recurring todo is tagged by its series, so today's reminder replaces yesterday's leftover", async () => {
