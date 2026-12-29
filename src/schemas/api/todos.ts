@@ -46,14 +46,46 @@ export type CreateTodoInput = z.infer<typeof CreateTodoSchema>;
 export const TodoTimeScopeSchema = z.enum(["this", "all"]);
 export type TodoTimeScope = z.infer<typeof TodoTimeScopeSchema>;
 
-export const UpdateTodoSchema = CreateTodoSchema.partial().extend({
+const TodoEditFields = CreateTodoSchema.partial().extend({
   actual_minutes: Minutes.nullable().optional(),
+});
+
+export const UpdateTodoSchema = TodoEditFields.extend({
   time_scope: TodoTimeScopeSchema.optional(),
 }).refine((p) => p.time_scope === undefined || p.time !== undefined, {
   path: ["time"],
   message: "A time change requires time (HH:mm or null).",
 });
 export type UpdateTodoInput = z.infer<typeof UpdateTodoSchema>;
+
+export type SplitSubtaskInput = {
+  id?: string;
+  title?: string;
+  description?: string | null;
+  subtasks?: SplitSubtaskInput[];
+};
+
+const splitSubtaskSchema = (depth: number): z.ZodType<SplitSubtaskInput> =>
+  z.strictObject({
+    id: z.uuid().optional(),
+    title: CreateTodoSchema.shape.title.optional(),
+    description: CreateTodoSchema.shape.description.unwrap().nullable().optional(),
+    subtasks: depth === 50
+      ? z.never().optional()
+      : z.array(z.lazy(() => splitSubtaskSchema(depth + 1))).optional(),
+  }).refine(({ id, title }) => id !== undefined || title !== undefined, {
+    path: ["title"],
+    message: "A new subtask requires a title.",
+  });
+
+export const SplitTodoSchema = TodoEditFields.omit({
+  parent_id: true,
+  recurrence_template_id: true,
+}).extend({
+  description: CreateTodoSchema.shape.description.unwrap().nullable().optional(),
+  subtasks: z.array(splitSubtaskSchema(1)).optional(),
+}).strict();
+export type SplitTodoInput = z.infer<typeof SplitTodoSchema>;
 
 export const ListTodosQuerySchema = z.object({
   cursor: z.string().optional(),
@@ -77,12 +109,22 @@ export type CompleteTodoInput = z.infer<typeof CompleteTodoSchema>;
 export const DeleteTodoQuerySchema = z
   .object({
     scope: z
-      .enum(["this", "future", "this_and_future", "all"])
+      .enum(["this", "future", "this_and_future", "all", "today_and_future"])
       .optional()
       .default("this"),
+    from_date: z.iso.date().optional(),
   })
-  .transform(({ scope }) => ({
-    scope: scope === "this_and_future" ? ("future" as const) : scope,
+  .refine(
+    ({ scope, from_date }) => scope !== "today_and_future" || from_date !== undefined,
+    { path: ["from_date"], message: "from_date is required for today_and_future" }
+  )
+  .transform(({ scope, from_date }) => ({
+    scope: scope === "this_and_future"
+      ? ("future" as const)
+      : scope === "today_and_future"
+        ? ("all" as const)
+        : scope,
+    from_date,
   }));
 export type DeleteTodoQueryInput = z.infer<typeof DeleteTodoQuerySchema>;
 

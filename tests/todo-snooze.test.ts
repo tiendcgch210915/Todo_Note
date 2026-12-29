@@ -159,6 +159,14 @@ test("the time is computed in the user's zone, not the server's", () => {
   assert.equal(result.remindAt.toISOString(), at(DATE, "15:45", 0, zone).toISOString());
 });
 
+test("a snooze in a repeated hour uses the first schedulable minute after the delay", () => {
+  const zone = "America/New_York";
+  const appointment = new Date("2026-11-01T05:45:00Z");
+  const result = computeSnoozeTarget(appointment, appointment, 30, zone);
+  assert.deepEqual([result.date, result.time], ["2026-11-01", "02:00"]);
+  assert.equal(result.remindAt.toISOString(), "2026-11-01T07:00:00.000Z");
+});
+
 // ── REST ─────────────────────────────────────────────────────────────────────
 
 const request = (method: "GET" | "POST", url: string, payload?: object, userId: string | null = USER_ID) =>
@@ -484,6 +492,25 @@ test("the REST route answers 409 duplicate for that refusal and changes nothing"
 });
 
 // ── guards ───────────────────────────────────────────────────────────────────
+
+test("a stale snooze keeps the newer recurring reminder and its scheduled job", async () => {
+  const before = await createTodo({ recurrence_type: "daily", time: "08:00" });
+  await todosService.updateTodo(USER_ID, before.id, { time: "08:20", time_scope: "this" });
+
+  await assert.rejects(
+    todosService.updateTodo(
+      USER_ID,
+      before.id,
+      { scheduled_date: NEXT, time: "08:00", time_scope: "this" },
+      { reminderBefore: before, dismiss: { force: true } }
+    ),
+    (error) => error instanceof todosService.ServiceError && error.code === "reminder_changed"
+  );
+  assert.deepEqual(await rowOf(before.id), { scheduled_date: DATE, time: "08:20", status: "open" });
+  assert.deepEqual(await jobs(before.id, "todo_reminder"), [at(DATE, "08:20").toISOString()]);
+  await cards.flushDismissals();
+  assert.deepEqual(dismissMessages(), []);
+});
 
 test("the service reports why a todo cannot be snoozed", async () => {
   const done = await createTodo();

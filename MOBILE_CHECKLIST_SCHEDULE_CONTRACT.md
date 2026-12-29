@@ -359,7 +359,7 @@ Other copy changed in the same release:
 
 ## Notification tags (one card per task)
 
-Every push the job system sends carries a **tag** twice: as `android.notification.tag` and as `data.tag`. Android replaces a notification that has the same tag as one already in the tray, so a user who was away comes back to one up-to-date card per topic instead of a pile of repeats.
+Each push carries a `data.tag`. System-rendered pushes also set `android.notification.tag`. The app uses the same tag and a stable Android notification ID when it renders a card so the next push replaces the previous one.
 
 | Tag | Used by | Effect |
 | --- | --- | --- |
@@ -370,9 +370,8 @@ Every push the job system sends carries a **tag** twice: as `android.notificatio
 
 What the app has to do:
 
-- **Background / app closed:** nothing. The system shows the notification and applies `android.notification.tag` by itself.
-- **Foreground:** FCM does not show anything while the app is open; if the app displays its own local notification, give it **`data.tag` as its tag** (and a fixed id, for example 0) so it replaces in the same way. Old servers sent no `tag`: fall back to the current behaviour when `data.tag` is missing.
-- **Clearing:** the server cannot delete a notification already on the device, and replacing is the only thing it does. A card therefore stays until it is replaced or swiped away, even if the todo was completed meanwhile. To tidy that up, cancel by tag when the app opens or syncs and sees the task is done or deleted. Expected to work with `NotificationManager.cancel(tag, 0)` (the FCM SDK posts with id 0) or `flutter_local_notifications` `cancel(0, tag: ...)`; confirm on a real device, the server side of this has not been exercised against one.
+- Android displays system-rendered messages in the background. The foreground handler posts them with `data.tag` and ID 0. See “Snooze a todo's reminder” for app-rendered Todo cards.
+- Cancel by tag and notification ID when a todo is completed, deleted, or rescheduled. For a Todo tag, cancel both ID 0 and the app's ID derived from the tag.
 - `tag` is a plain string, at most 128 characters; treat it as opaque.
 
 ### Removing a card when the todo's time or date changes (`type: "dismiss"`)
@@ -385,7 +384,7 @@ When the user changes the **reminder time or date** of a todo (REST, sync push o
 
 (all strings; `android.priority = high`, `ttl` 3 minutes.) **The app must handle it, otherwise nothing is removed:**
 
-- In the FCM background/foreground handler, when `data.type == "dismiss"`: cancel the notification whose tag is `data.tag` (see "Clearing" above for the calls), show **nothing**, and do not navigate. Unknown or missing `tag` -> ignore.
+- In the FCM background/foreground handler, cancel by tag and notification ID when `data.type == "dismiss"`. Ignore unknown or missing tags. Keep the current screen and show no notification.
 - If the platform lets you read when a notification was posted (`StatusBarNotification.getPostTime()`), cancel only notifications posted **at or before** `data.before`. The server already avoids sending a dismiss when a new notification with the same tag is due within 4 minutes, so this is a second safety net, not a requirement.
 - Make sure your background handler does **not** turn a data-only message into a visible notification; older handlers that build a notification from `data.title` / `data.body` must skip `dismiss`.
 
@@ -445,7 +444,7 @@ A reminder that was held or spaced out and goes out later than the appointment t
 
 ## Snooze a todo's reminder (`POST /api/v1/todos/:id/snooze`)
 
-Like an alarm clock's snooze: the user cannot act now, so the todo's reminder moves N minutes later, every device gets the new time, and the notification on the phones disappears. The app offers **5, 10, 15, 30, 60 minutes or a custom number**; the server accepts any whole number of minutes from **1 to 1440** (a day; further away is "move to another day").
+Snooze moves the reminder and dismisses its notification on each device. The server accepts whole numbers from **1 to 1440** minutes. Use the occurrence ID from `data.id`.
 
 **Request** (user JWT; applies to a todo that has a date and a time, top-level, open or in progress)
 
@@ -473,9 +472,11 @@ Like an alarm clock's snooze: the user cannot act now, so the todo's reminder mo
 | 409 | `{ "error": "todo_completed" }` | Done or archived: nothing is left to remind about. Drop the card. |
 | 409 | `{ "error": "no_reminder" }` | The todo has no date or no time, or it is a subtask: there is no reminder to move. |
 | 409 | `{ "error": "duplicate" }` | A recurring todo whose snooze would roll over midnight onto a day another occurrence of the series already holds. Offer a shorter snooze. |
+| 409 | `{ "error": "reminder_changed" }` | The todo changed while the snooze was being saved. Refresh the todo before trying again. |
 | 401 | | The usual auth handling. |
 
 **The new time** is `minutes` after the **later** of the todo's current reminder time and the current minute, in the user's time zone (`users.timezone`, default `Asia/Ho_Chi_Minh`). Seconds are dropped (the time is `HH:mm`).
+If a repeated local time maps to an earlier instant, the server uses the first schedulable minute at or after the requested time.
 
 | Situation | Todo | Snooze | Now | Result |
 | --- | --- | --- | --- | --- |
@@ -496,8 +497,8 @@ An overdue todo (dated before today) lands on today; the past day is closed firs
 
 **What the app has to do:**
 
-- **Where the button can be.** A reminder that the system draws itself (the app is in the background or closed; the FCM `notification` block) is drawn by Android and **cannot carry action buttons**. Only a notification the app draws itself can: the foreground case (`PushMessageDispatcher.onForegroundMessage` -> `PluginNotificationSink.show`) can add a "Snooze" action; everywhere else the snooze has to start from the todo (tapping the card opens it, and the todo screen offers the same picker).
-- **The picker:** 5 / 10 / 15 / 30 / 60 minutes and "Custom" (whole minutes, 1 to 1440). On a choice call the endpoint and cancel the local card at once (`TrayCleanup`, tag `todo:<series root id or todo id>`); the dismiss message only covers the other devices.
+- Migration `0031_device_local_todo_cards.sql` enables per-device rollout. Android clients opt in by sending `localTodoCards: true` during `POST /api/v1/devices`. They receive high-priority data-only Todo cards with `render: "todo_card_v1"`, `user_id`, `title`, and `body` alongside the routing data. Render these cards in the foreground and background for the matching signed-in account. Add **Hoãn** to `type: "todo"` cards and use the same tag-derived ID for `todo_timer_end` so it replaces the reminder card. Older devices receive system-rendered pushes and can open the todo to snooze it.
+- The picker offers 5, 15, 30, and 60 minutes and custom integers from 1 to 1440. When the user chooses, call the endpoint and cancel the local card by tag and ID (`TrayCleanup`). The server also sends a dismiss to the user's devices.
 - **Show the result** from the response (`todo.time`, and `todo.scheduled_date` when it moved) and update the local copy of the todo; the other devices pick it up with their next pull.
 - **`404` / `409 todo_completed`:** drop the card and the todo is gone or finished. `409 no_reminder`: the card is stale. `409 duplicate`: tell the user to pick a shorter time.
 - **Offline.** The endpoint needs the network. If the app wants snooze to work offline it applies the same rule locally (the table above) and saves it as a normal edit of the todo with `time_scope: "this"`; the server then handles it like any time edit (jobs re-armed, and the old card removed by the ordinary `dismiss` rules).
@@ -513,7 +514,7 @@ Tests: `tests/todo-snooze.test.ts`.
 - Manual send: `npm run notify:job-test -- <userId> checklist_due` (then `--cleanup`).
 - Day marks and start-day rule: migration `0023_checklist_occurrence_marks.sql` creates `checklist_occurrence_marks` and indexes `checklist_runs` by `started_at` (dropping the unused `completed_at` index). Apply it with `npm run db:migrate` **before** deploying the code: the sync pull selects the new table, so an unmigrated database fails every pull. Covered by `tests/checklist-occurrence-marks.test.ts` (rule, REST, sync, reminders, habits) and `tests/migration-0023.test.ts`.
 - Reminder repeat: migration `0027_todo_reminder_repeat.sql` (see "Reminder repeat" above), covered by `tests/reminder-repeat.test.ts` and `tests/migration-0027.test.ts`.
-- Snooze: no migration; it is a new endpoint on the existing todo columns and the existing `dismiss` message (see "Snooze a todo's reminder"), covered by `tests/todo-snooze.test.ts`.
+- Apply `0031_device_local_todo_cards.sql` for app-rendered Todo cards and `0031_sync_write_cursor.sql` for incremental sync. Snooze and device delivery are covered by `tests/todo-snooze.test.ts` and `tests/notification-jobs.test.ts`.
 - Card removal on reschedule: migration `0026_notification_card_key.sql` adds the nullable column `notification_jobs.card_key` (the schedule a delivered reminder / repeat was sent for). Apply it with `npm run db:migrate` **before** deploying the code: the tick writes the column when it marks a job sent. Covered by `tests/notification-dismiss.test.ts`.
 - Removed overdue nudge: migration `0024_cancel_checklist_overdue.sql` cancels the pending `checklist_overdue` jobs (history is kept and the kind stays allowed in the table). It is a data cleanup only: even if it has not run yet, the server cancels any leftover `checklist_overdue` job when it comes due instead of sending it. Tests: `tests/overdue-nudges.test.ts` (checklist section), `tests/checklist-due.test.ts`, `tests/migration-0024.test.ts`.
 - Pause: migration `0021_checklist_schedule_pause.sql` adds the two nullable columns `paused_from` / `paused_until` (existing rows = not paused). Apply it with `npm run db:migrate` **before** deploying the code, because the code selects and writes them. Covered by the `pause` tests in `tests/checklist-schedule.test.ts` (expansion), `tests/checklist-schedule-api.test.ts` (REST, sync, jobs) and `tests/checklist-due.test.ts` (planner, overdue nudges, re-validation before sending).

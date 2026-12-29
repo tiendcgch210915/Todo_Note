@@ -260,8 +260,8 @@ test("every table of the pull is stamped on insert and on update", async () => {
 test("the migration backfills existing rows with their updated_at (created_at, then nothing, when it is missing)", async () => {
   const dir = join(process.cwd(), "migrations");
   const files = (await readdir(dir)).filter((file) => file.endsWith(".sql")).sort();
-  const migration = files.find((file) => file.startsWith("0031_"));
-  assert.ok(migration, "0031 migration exists");
+  const migration = "0031_sync_write_cursor.sql";
+  assert.ok(files.includes(migration), "sync write cursor migration exists");
   const db = createClient({ url: "file::memory:" });
   try {
     const apply = async (file: string) => {

@@ -52,6 +52,7 @@ export type PushDevice = {
   id: string;
   registrationId: string;
   kind: DeviceKind;
+  localTodoCards?: boolean;
 };
 
 export type PushMessage = {
@@ -71,6 +72,8 @@ export type PushMessage = {
    * HTTP v1 expects). Omitted = FCM default (4 weeks).
    */
   ttlMs?: number;
+  /** Set for Todo cards that capable Android devices can render themselves. */
+  todoCardUserId?: string;
 };
 
 /** A message with no visible notification: only `data` reaches the app. */
@@ -369,6 +372,22 @@ export const sendFirebasePush = async (
   message: PushMessage
 ): Promise<PushResult> => {
   validatePushPayload(message);
+  if (message.todoCardUserId && message.devices.some((device) => device.localTodoCards)) {
+    const localCard = {
+      data: {
+        ...message.data,
+        render: "todo_card_v1",
+        user_id: message.todoCardUserId,
+        title: message.title,
+        body: message.body,
+      },
+      ttlMs: message.ttlMs,
+    };
+    validateDataPayload(localCard);
+    return deliver(message.devices, (device) =>
+      device.localTodoCards ? buildDataMessage(device, localCard) : buildMessage(device, message)
+    );
+  }
   return deliver(message.devices, (device) => buildMessage(device, message));
 };
 

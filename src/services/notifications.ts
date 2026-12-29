@@ -29,6 +29,7 @@ export type RegisterDeviceInput = {
   registrationId: string;
   kind: notificationsRepo.DeviceKind;
   platform: notificationsRepo.DevicePlatform;
+  localTodoCards?: boolean;
   /** Registration this device used before (FID/token rotation); see upsertUserDevice. */
   previousRegistrationId?: string | null;
 };
@@ -80,6 +81,7 @@ const sendToUser = async (input: {
   channelId?: string;
   tag?: string;
   ttlMs?: number;
+  localTodoCard?: boolean;
 }): Promise<PushResult & { deviceCount: number }> => {
   const allDevices = await notificationsRepo.listDevicesByUser(input.userId);
   // A message aimed at one device NEVER falls back to the user's other devices:
@@ -101,6 +103,7 @@ const sendToUser = async (input: {
       id: device.id,
       registrationId: device.registration_id,
       kind: device.kind,
+      ...(input.localTodoCard && device.local_todo_cards ? { localTodoCards: true } : {}),
     })),
     title: input.title,
     body: input.body,
@@ -110,6 +113,7 @@ const sendToUser = async (input: {
     channelId: input.channelId,
     tag: input.tag,
     ttlMs: input.ttlMs,
+    ...(input.localTodoCard ? { todoCardUserId: input.userId } : {}),
   });
 
   if (result.invalidDeviceIds.length > 0) {
@@ -139,6 +143,8 @@ export type NotifyOptions = {
   tag?: string;
   /** FCM lifespan in milliseconds. */
   ttlMs?: number;
+  /** Let opted-in clients render this Todo card with their Android actions. */
+  localTodoCard?: boolean;
 };
 
 export type NotifyUserResult = {

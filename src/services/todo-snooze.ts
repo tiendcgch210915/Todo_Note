@@ -26,7 +26,7 @@
 import * as settingsRepo from "../repositories/notification-settings.js";
 import * as todosRepo from "../repositories/todos.js";
 import type { SnoozeTodoInput } from "../schemas/api/todos.js";
-import { getLocalNowParts, localDateTimeToUtc } from "../utils/time.js";
+import { getLocalNowParts, HHMM_RE, localDateTimeToUtc } from "../utils/time.js";
 import { snoozeDismissTtlMs } from "./notification-cards.js";
 import { resolveSettings } from "./notification-schedule.js";
 import { ServiceError, updateTodo } from "./todos.js";
@@ -62,14 +62,16 @@ export const computeSnoozeTarget = (
   minutes: number,
   timezone: string
 ): SnoozeTarget => {
-  const currentMinute = Math.floor(now.getTime() / 60_000) * 60_000;
+  const minuteMs = 60_000;
+  const currentMinute = Math.floor(now.getTime() / minuteMs) * minuteMs;
   const base = Math.max(appointment.getTime(), currentMinute);
-  const local = getLocalNowParts(timezone, new Date(base + minutes * 60_000));
-  return {
-    date: local.date,
-    time: local.hhmm,
-    remindAt: localDateTimeToUtc(local.date, local.hhmm, timezone),
-  };
+  // A repeated wall time can map to the earlier offset. Advance to the first
+  // local minute the scheduler can represent at or after the requested delay.
+  for (let target = base + minutes * minuteMs; ; target += minuteMs) {
+    const local = getLocalNowParts(timezone, new Date(target));
+    const remindAt = localDateTimeToUtc(local.date, local.hhmm, timezone);
+    if (remindAt.getTime() >= target) return { date: local.date, time: local.hhmm, remindAt };
+  }
 };
 
 export type SnoozeResult = {
@@ -99,7 +101,7 @@ const assertDateFreeInSeries = async (
 /**
  * Snooze `id` by `input.minutes`. Throws `ServiceError("not_found")` (unknown, foreign or deleted), `SnoozeError`
  * (done/archived, or no reminder time) and `ServiceError("duplicate")` (a recurring todo whose snooze would roll over
- * to a day another occurrence already holds). `now` is only for tests.
+ * to a day another occurrence already holds) or `ServiceError("reminder_changed")` (a concurrent edit).
  */
 export const snoozeTodo = async (
   userId: string,
@@ -112,7 +114,7 @@ export const snoozeTodo = async (
   if (before.status !== "open" && before.status !== "in_progress") {
     throw new SnoozeError("todo_completed");
   }
-  if (before.parent_id !== null || !before.scheduled_date || !before.time) {
+  if (before.parent_id !== null || !before.scheduled_date || !before.time || !HHMM_RE.test(before.time)) {
     throw new SnoozeError("no_reminder");
   }
 
@@ -122,29 +124,37 @@ export const snoozeTodo = async (
     ctx ?? { timezone: null, morning_time: null, evening_time: null }
   );
   const appointment = localDateTimeToUtc(before.scheduled_date, before.time, timezone);
+  if (!Number.isFinite(appointment.getTime())) throw new SnoozeError("no_reminder");
   const target = computeSnoozeTarget(appointment, now, input.minutes, timezone);
 
   const dateChanges = target.date !== before.scheduled_date;
   if (dateChanges) await assertDateFreeInSeries(userId, before, target.date);
 
-  const todo = await updateTodo(
-    userId,
-    id,
-    {
-      ...(dateChanges ? { scheduled_date: target.date } : {}),
-      time: target.time,
-      time_scope: "this",
-    },
-    {
-      now,
-      dismiss: { force: true, ttlMs: snoozeDismissTtlMs(target.remindAt.getTime() - now.getTime()) },
+  try {
+    const todo = await updateTodo(
+      userId,
+      id,
+      {
+        ...(dateChanges ? { scheduled_date: target.date } : {}),
+        time: target.time,
+        time_scope: "this",
+      },
+      {
+        now,
+        reminderBefore: before,
+        dismiss: { force: true, ttlMs: snoozeDismissTtlMs(target.remindAt.getTime() - now.getTime()) },
+      }
+    );
+    return {
+      todo,
+      minutes: input.minutes,
+      remind_at: target.remindAt.toISOString(),
+      previous: { scheduled_date: before.scheduled_date, time: before.time },
+    };
+  } catch (error) {
+    if (dateChanges && error instanceof ServiceError && error.code === "reminder_changed") {
+      await assertDateFreeInSeries(userId, before, target.date);
     }
-  );
-
-  return {
-    todo,
-    minutes: input.minutes,
-    remind_at: target.remindAt.toISOString(),
-    previous: { scheduled_date: before.scheduled_date, time: before.time },
-  };
+    throw error;
+  }
 };

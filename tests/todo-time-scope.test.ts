@@ -36,7 +36,7 @@ before(async () => {
 });
 after(async () => { await app.close(); turso.close(); });
 
-const request = (method: "GET" | "PATCH", url: string, payload?: object, userId = USER_ID) =>
+const request = (method: "GET" | "PATCH" | "DELETE" | "POST", url: string, payload?: object, userId = USER_ID) =>
   app.inject({ method, url, payload, headers: { authorization: `Bearer ${signUserToken(app, userId)}` } });
 const createSeries = async (time: string | null, date = today) =>
   (await todos.createTodo(USER_ID, { title: "Recurring todo", scheduled_date: date, time, recurrence_type: "daily" })).todo;
@@ -45,6 +45,52 @@ const complete = async (id: string) => {
   assert.ok(next);
   return next;
 };
+
+test("snooze moves the reminder across midnight and preserves the recurring series default", async () => {
+  const root = await createSeries("23:50", tomorrow);
+  const url = `/todos/${root.id}/snooze`;
+  assert.equal((await request("POST", url, { minutes: 0 })).statusCode, 400);
+  assert.equal((await request("POST", url, { minutes: 30 }, OTHER_USER_ID)).statusCode, 404);
+
+  const date = addDays(tomorrow, 1);
+  const runAt = localDateTimeToUtc(date, "00:20", zone).toISOString();
+  const response = await request("POST", url, { minutes: 30 });
+  assert.equal(response.statusCode, 200, response.body);
+  const result = response.json();
+  assert.equal(result.todo.scheduled_date, date);
+  assert.equal(result.todo.time, "00:20");
+  assert.equal(result.remind_at, runAt);
+  assert.deepEqual(result.previous, { scheduled_date: tomorrow, time: "23:50" });
+  const jobs = await turso.execute({
+    sql: "SELECT run_at FROM notification_jobs WHERE ref_id = ? AND kind = 'todo_reminder' AND status = 'pending'",
+    args: [root.id],
+  });
+  assert.deepEqual(jobs.rows.map((row) => row.run_at), [runAt]);
+
+  const sameTimeNextDay = await request("POST", url, { minutes: 1440 });
+  assert.equal(sameTimeNextDay.statusCode, 200, sameTimeNextDay.body);
+  assert.equal(sameTimeNextDay.json().todo.scheduled_date, addDays(date, 1));
+  assert.equal(sameTimeNextDay.json().todo.time, "00:20", "keep the snoozed time after the date-change trigger");
+
+  const next = await complete(root.id);
+  assert.equal(next.time, "23:50");
+  assert.deepEqual((await request("POST", url, { minutes: 5 })).json(), { error: "todo_completed" });
+});
+
+test("a cross-midnight snooze cannot move a recurring occurrence onto an occupied day", async () => {
+  const root = await createSeries("23:55", tomorrow);
+  const next = await complete(root.id);
+  const later = await complete(next.id);
+  await turso.execute({
+    sql: "UPDATE todos SET status = 'open' WHERE id = ?",
+    args: [next.id],
+  });
+  const response = await request("POST", `/todos/${next.id}/snooze`, { minutes: 15 });
+  assert.equal(response.statusCode, 409, response.body);
+  assert.deepEqual(response.json(), { error: "duplicate" });
+  assert.equal((await todos.getTodoDetail(USER_ID, next.id)).todo.time, "23:55");
+  assert.equal((await todos.getTodoDetail(USER_ID, later.id)).todo.time, "23:55");
+});
 
 test("a recurring PATCH asks once, applies nothing before the choice, and restores the usual time the next day", async () => {
   const root = await createSeries("08:00");
@@ -75,6 +121,33 @@ test("a recurring PATCH asks once, applies nothing before the choice, and restor
   const next = await complete(root.id);
   assert.equal(next.scheduled_date, tomorrow);
   assert.equal(next.time, "08:00");
+});
+
+test("deleting a recurring occurrence uses the series default for the next reminder", async () => {
+  const root = await createSeries("08:00", tomorrow);
+  const override = await request("PATCH", `/todos/${root.id}`, { time: "10:15", time_scope: "this" });
+  assert.equal(override.statusCode, 200);
+  const removed = await request("DELETE", `/todos/${root.id}?scope=this`);
+  assert.equal(removed.statusCode, 204);
+
+  const { rows } = await turso.execute({
+    sql: "SELECT id, scheduled_date, time FROM todos WHERE user_id = ? AND recurrence_template_id = ? AND deleted_at IS NULL",
+    args: [USER_ID, root.id],
+  });
+  assert.equal(rows.length, 1);
+  const [next] = rows;
+  const nextDate = addDays(tomorrow, 1);
+  assert.equal(next.scheduled_date, nextDate);
+  assert.equal(next.time, "08:00");
+
+  const reminders = await turso.execute({
+    sql: "SELECT ref_id, status, run_at FROM notification_jobs WHERE kind = 'todo_reminder' AND ref_id IN (?, ?)",
+    args: [root.id, next.id],
+  });
+  assert.equal(reminders.rows.find((row) => row.ref_id === root.id)?.status, "cancelled");
+  const nextReminder = reminders.rows.find((row) => row.ref_id === next.id);
+  assert.equal(nextReminder?.status, "pending");
+  assert.equal(nextReminder?.run_at, localDateTimeToUtc(nextDate, "08:00", zone).toISOString());
 });
 
 test("all occurrences updates open and parked siblings from a generated occurrence, including their reminder jobs", async () => {
