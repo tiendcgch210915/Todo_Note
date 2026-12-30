@@ -446,6 +446,7 @@ export const writeTodoUpdate = async (
               AND status != 'done' AND scheduled_date IS NOT NULL
               AND EXISTS (SELECT 1 FROM todos WHERE id = ? AND user_id = ? AND deleted_at IS NULL
                             AND parent_id IS NULL AND COALESCE(recurrence_template_id, id) = ?)
+              ${condition ? "AND changes() > 0" : ""}
             RETURNING id`,
       args: [edit.time, updatedAt, userId, edit.seriesId, edit.seriesId, id, ...seriesArgs],
     });
@@ -539,7 +540,7 @@ export const updateTodoAndSeriesTime = async (
   edit?: SeriesTimeEdit,
   reminderBefore?: TodoRow
 ): Promise<{ todo: TodoRow | null; siblingIds: string[] }> => {
-  const current = await getTodoByIdScoped(id, userId);
+  const current = reminderBefore ?? await getTodoByIdScoped(id, userId);
   if (!current) return { todo: null, siblingIds: [] };
 
   await validateTodoEdit(id, userId, current, patch);

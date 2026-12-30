@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { TIMER } from "../../config/notification-policy.js";
+import { SNOOZE, TIMER } from "../../config/notification-policy.js";
 
 const IsoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD");
 const IsoDT = z.iso.datetime();
@@ -87,10 +87,6 @@ export const SplitTodoSchema = TodoEditFields.omit({
 }).strict();
 export type SplitTodoInput = z.infer<typeof SplitTodoSchema>;
 
-export const SnoozeTodoSchema = z.object({
-  minutes: z.number().int().min(1).max(1440),
-});
-
 export const ListTodosQuerySchema = z.object({
   cursor: z.string().optional(),
   limit: z.coerce.number().int().min(1).max(100).default(20),
@@ -134,6 +130,13 @@ export type DeleteTodoQueryInput = z.infer<typeof DeleteTodoQuerySchema>;
 
 export const ToggleFrogSchema = z.object({ date: IsoDate });
 export type ToggleFrogInput = z.infer<typeof ToggleFrogSchema>;
+
+// ── Hoãn nhắc (POST /todos/:id/snooze) ───────────────────────────────────────
+// Số phút nguyên: 5/10/15/30/60 là các lựa chọn sẵn của app, "tùy chỉnh" là số bất kỳ trong khoảng.
+export const SnoozeTodoSchema = z.object({
+  minutes: z.number().int().min(SNOOZE.minMinutes).max(SNOOZE.maxMinutes),
+});
+export type SnoozeTodoInput = z.infer<typeof SnoozeTodoSchema>;
 
 export const ClassifyEisenhowerSchema = z.object({
   is_important: z.boolean().nullable(),

@@ -5,7 +5,7 @@ process.env.TURSO_DATABASE_URL = "file::memory:";
 process.env.TURSO_AUTH_TOKEN = "";
 
 const { turso } = await import("../src/config/db.js");
-const { createNotificationTables } = await import("./helpers/migrations.js");
+const { createNotificationTables, installSyncStamps } = await import("./helpers/migrations.js");
 const tagsService = await import("../src/services/tags.js");
 const todosService = await import("../src/services/todos.js");
 const dashboard = await import("../src/services/dashboard.js");
@@ -297,6 +297,8 @@ before(async () => {
     )
   `);
   await createDailyTodoLogTables(turso);
+  // Delta pulls read `sync_stamps` (migration 0031); the hand-built schema above needs it too.
+  await installSyncStamps(turso);
 });
 
 beforeEach(async () => {
