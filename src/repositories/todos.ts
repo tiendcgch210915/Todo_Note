@@ -1555,21 +1555,58 @@ export const listTriggeredTodos = async (
   return (res.rows as unknown as Record<string, unknown>[]).map(mapRow);
 };
 
-export const listTodosByHabitDate = async (
+type HabitTodoCompletion = Pick<TodoRow, "status" | "completed_at">;
+
+export const getHabitTodoDay = async (
   userId: string,
-  habitId: string,
-  scheduledDate: string
-): Promise<TodoRow[]> => {
+  todoId: string,
+  habitId: string
+): Promise<{ date: string; todos: HabitTodoCompletion[] } | null> => {
+  // Keep an explicit date if present. An undated subtask uses the nearest dated ancestor.
+  // A linked descendant takes precedence over a linked ancestor on that same day.
   const res = await turso.execute({
-    sql: `SELECT ${TODO_COLUMNS} FROM todos
-          WHERE user_id = ?
-            AND habit_id = ?
-            AND scheduled_date = ?
-            AND deleted_at IS NULL
-          ORDER BY position ASC, created_at ASC`,
-    args: [userId, habitId, scheduledDate],
+    sql: `WITH RECURSIVE ancestors(parent_id, scheduled_date) AS (
+            SELECT parent_id, scheduled_date FROM todos
+            WHERE id = ? AND user_id = ? AND habit_id = ?
+              AND status = 'done' AND deleted_at IS NULL
+            UNION
+            SELECT t.parent_id, t.scheduled_date FROM todos t
+            JOIN ancestors a ON t.id = a.parent_id
+            WHERE a.scheduled_date IS NULL AND t.user_id = ? AND t.deleted_at IS NULL
+          ), habit_day AS (
+            SELECT scheduled_date FROM ancestors WHERE scheduled_date IS NOT NULL
+          ), day_todos(id, parent_id) AS (
+            SELECT t.id, t.parent_id FROM todos t
+            JOIN habit_day d ON t.scheduled_date = d.scheduled_date
+            WHERE t.user_id = ? AND t.deleted_at IS NULL AND t.status <> 'archived'
+            UNION
+            SELECT t.id, t.parent_id FROM todos t
+            JOIN day_todos p ON t.parent_id = p.id
+            WHERE t.user_id = ? AND t.deleted_at IS NULL
+              AND t.status <> 'archived' AND t.scheduled_date IS NULL
+          ), linked AS (
+            SELECT t.id, t.parent_id, t.status, t.completed_at FROM todos t
+            JOIN day_todos d ON d.id = t.id WHERE t.habit_id = ?
+          ), superseded(id) AS (
+            SELECT parent_id FROM linked WHERE parent_id IS NOT NULL
+            UNION
+            SELECT p.parent_id FROM day_todos p
+            JOIN superseded s ON s.id = p.id WHERE p.parent_id IS NOT NULL
+          )
+          SELECT d.scheduled_date, t.status, t.completed_at
+          FROM linked t
+          CROSS JOIN habit_day d
+          WHERE NOT EXISTS (SELECT 1 FROM superseded s WHERE s.id = t.id)`,
+    args: [todoId, userId, habitId, userId, userId, userId, habitId],
   });
-  return (res.rows as unknown as Record<string, unknown>[]).map(mapRow);
+  if (res.rows.length === 0) return null;
+  return {
+    date: res.rows[0].scheduled_date as string,
+    todos: res.rows.map((row) => ({
+      status: row.status as TodoRow["status"],
+      completed_at: (row.completed_at as string | null) ?? null,
+    })),
+  };
 };
 
 // ============================================================

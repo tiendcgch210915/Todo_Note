@@ -54,8 +54,8 @@ export const getCloseCursor = async (userId: string): Promise<string | null> => 
 
 /**
  * Habit hoạt động ngày `date` (chưa xóa, chưa archive, start_date <= date <= end_date — đúng
- * quy tắc mẫu số của countDayHabits ở dashboard) mà chưa có log SỐNG cho ngày đó.
- * Log đã xóa mềm không tính là "đã có log".
+ * quy tắc mẫu số của countDayHabits ở dashboard) mà chưa từng ghi log cho ngày đó.
+ * Giữ trống ngày người dùng đã xóa log.
  */
 export const listHabitIdsMissingLog = async (
   userId: string,
@@ -68,31 +68,26 @@ export const listHabitIdsMissingLog = async (
             AND h.is_archived = 0
             AND h.start_date <= ?
             AND (h.end_date IS NULL OR h.end_date >= ?)
+            AND (h.frequency_type <> 'daily' OR h.frequency_interval = 1
+              OR (julianday(?) - julianday(h.start_date)) % h.frequency_interval = 0)
             AND NOT EXISTS (
               SELECT 1 FROM habit_logs l
-              WHERE l.habit_id = h.id AND l.log_date = ? AND l.deleted_at IS NULL
+              WHERE l.habit_id = h.id AND l.log_date = ?
             )
           ORDER BY h.id`,
-    args: [userId, date, date, date],
+    args: [userId, date, date, date, date],
   });
   return (res.rows as unknown as Record<string, unknown>[]).map(
     (row) => row.id as string
   );
 };
 
-// Chèn dòng mới; nếu đã có dòng ĐÃ XÓA MỀM thì hồi sinh thành 0; dòng sống không bao giờ bị đụng
-// (mệnh đề WHERE của DO UPDATE), nên chạy lại hay chạy song song với thao tác thật đều an toàn.
+// Giữ nguyên dòng đang sống và dòng đã xóa nếu có thao tác ghi đồng thời.
 const CLOSE_LOG_SQL = `
   INSERT INTO habit_logs
     (id, habit_id, log_date, completed, note, created_at, updated_at, deleted_at, auto_closed)
   VALUES (?, ?, ?, 0, NULL, ?, ?, NULL, 1)
-  ON CONFLICT(habit_id, log_date) DO UPDATE SET
-    completed = 0,
-    note = NULL,
-    deleted_at = NULL,
-    updated_at = excluded.updated_at,
-    auto_closed = 1
-  WHERE habit_logs.deleted_at IS NOT NULL`;
+  ON CONFLICT(habit_id, log_date) DO NOTHING`;
 
 // MAX không bao giờ cho cursor lùi lại khi hai lượt quét (job + lazy) chạy cùng lúc.
 const CURSOR_SQL = `
@@ -105,7 +100,7 @@ const CURSOR_SQL = `
 /**
  * Điền completed=0 cho mọi habit thiếu log của `date` và đẩy cursor tới `date`, tất cả trong
  * MỘT batch: mỗi ngày hoặc xong trọn vẹn hoặc không có gì, rồi chạy lại là idempotent.
- * Trả về số habit được duyệt (đã chèn hoặc hồi sinh). Cố ý KHÔNG tính lại streak: một dòng 0
+ * Trả về số habit được duyệt. Cố ý KHÔNG tính lại streak: một dòng 0
  * không đổi kết quả streak, và tính lại sẽ bump habits.updated_at của mọi habit mỗi đêm.
  */
 export const closeHabitDay = async (

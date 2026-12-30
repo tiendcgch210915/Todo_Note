@@ -46,7 +46,7 @@ export const autoLogHabitsForCompletedRun = async (
   const logs: habitsRepo.HabitLogRow[] = [];
   for (const habit of habits) {
     const { log, written } = await habitsRepo.upsertAutoLog(habit.id, logDate, true);
-    logs.push(log);
+    if (log) logs.push(log);
     if (written) await habitsRepo.recomputeStreaks(habit.id);
   }
   return logs;
@@ -67,7 +67,7 @@ export const autoLogHabitsForMarkedDay = async (
   const logs: habitsRepo.HabitLogRow[] = [];
   for (const habit of habits) {
     const { log, written } = await habitsRepo.upsertAutoLog(habit.id, date, true);
-    logs.push(log);
+    if (log) logs.push(log);
     if (written) await habitsRepo.recomputeStreaks(habit.id);
   }
   return logs;

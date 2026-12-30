@@ -295,13 +295,13 @@ export const getChangesSince = async (
     })),
     runSyncQuery("habit_logs", turso.execute({
       sql: isInitial
-        ? `SELECT l.id, l.habit_id, l.log_date, l.completed, l.note,
+        ? `SELECT l.id, l.habit_id, l.log_date, l.completed, l.auto_closed, l.note,
                   l.created_at, l.updated_at, l.deleted_at
            FROM habit_logs l
            JOIN habits h ON h.id = l.habit_id
-           WHERE h.user_id = ? AND h.deleted_at IS NULL AND l.deleted_at IS NULL
+           WHERE h.user_id = ? AND h.deleted_at IS NULL
            ORDER BY l.updated_at DESC`
-        : `SELECT l.id, l.habit_id, l.log_date, l.completed, l.note,
+        : `SELECT l.id, l.habit_id, l.log_date, l.completed, l.auto_closed, l.note,
                   l.created_at, l.updated_at, l.deleted_at
            FROM habit_logs l
            JOIN habits h ON h.id = l.habit_id
@@ -645,15 +645,17 @@ export const upsertEntity = async (
         sql: `INSERT INTO habits
               (id, user_id, title, description, icon, color, frequency_type,
                target_per_period, active_weekdays, start_date, end_date,
-               checklist_template_id, current_streak, longest_streak, is_archived,
+               checklist_template_id, frequency_interval, current_streak, longest_streak, is_archived,
                created_at, updated_at, deleted_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?)
               ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 description = excluded.description,
                 icon = excluded.icon,
                 color = excluded.color,
                 frequency_type = excluded.frequency_type,
+                frequency_interval = CASE WHEN ? = 1
+                  THEN excluded.frequency_interval ELSE habits.frequency_interval END,
                 target_per_period = excluded.target_per_period,
                 active_weekdays = excluded.active_weekdays,
                 start_date = excluded.start_date,
@@ -670,8 +672,10 @@ export const upsertEntity = async (
           p.target_per_period ?? 1, p.active_weekdays ?? null,
           p.start_date, p.end_date ?? null,
           p.checklist_template_id ?? null,
+          p.frequency_interval ?? 1,
           p.is_archived ?? 0,
           createdAt, updatedAt, deletedAt,
+          hasOwn(p, "frequency_interval") ? 1 : 0,
           hasOwn(p, "checklist_template_id") ? 1 : 0,
         ]),
       });
@@ -1618,10 +1622,16 @@ export const resurrectHabitLogRow = async (
   // their `since` cursor would keep the change from ever reaching them in a delta pull.
   await turso.execute({
     sql: `UPDATE habit_logs
-          SET completed = ?, note = COALESCE(?, note),
+          SET completed = ?, note = ?,
               deleted_at = NULL, updated_at = ?, auto_closed = 0
-          WHERE id = ?`,
-    args: [completed, (patch.note as string | null) ?? null, nowISO(), serverLogId],
+          WHERE id = ? AND (
+            (deleted_at IS NULL AND auto_closed = 1)
+            OR (deleted_at IS NOT NULL AND updated_at < ?)
+          )`,
+    args: [
+      completed, (patch.note as string | null) ?? null, nowISO(), serverLogId,
+      (patch.updated_at as string | undefined) ?? "",
+    ],
   });
 };
 

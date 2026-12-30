@@ -41,6 +41,7 @@ export const createHabit = async (
     icon: input.icon ?? null,
     color: input.color,
     frequency_type: input.frequency_type,
+    frequency_interval: input.frequency_interval,
     target_per_period: input.target_per_period,
     active_weekdays: input.active_weekdays ?? null,
     start_date: input.start_date,

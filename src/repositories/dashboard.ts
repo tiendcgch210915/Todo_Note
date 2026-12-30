@@ -124,8 +124,10 @@ export const countDayHabits = async (
             AND h.deleted_at IS NULL
             AND h.is_archived = 0
             AND h.start_date <= ?
-            AND (h.end_date IS NULL OR h.end_date >= ?)`,
-    args: [date, userId, date, date],
+            AND (h.end_date IS NULL OR h.end_date >= ?)
+            AND (h.frequency_type <> 'daily' OR h.frequency_interval = 1
+              OR (julianday(?) - julianday(h.start_date)) % h.frequency_interval = 0)`,
+    args: [date, userId, date, date, date],
   });
   const row = res.rows[0] as unknown as Record<string, unknown>;
   return {

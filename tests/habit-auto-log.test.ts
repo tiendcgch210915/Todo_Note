@@ -18,6 +18,7 @@ const todosService = await import("../src/services/todos.js");
 const checklistsService = await import("../src/services/checklists.js");
 const { autoLogHabitsForCompletedRun } = await import("../src/services/checklist-habit-logs.js");
 const { processPush } = await import("../src/services/sync.service.js");
+const { getChangesSince } = await import("../src/repositories/sync.repo.js");
 const { applyAllMigrations } = await import("./helpers/migrations.js");
 const fx = await import("./helpers/notification-fixtures.js");
 
@@ -185,8 +186,8 @@ test("upsertAutoLog never touches a log the user set, whichever way either one p
       { completed: userDone ? 1 : 0, auto_closed: 0 },
       label
     );
-    assert.equal(attempt.log.note, "my note", label);
-    assert.equal(attempt.log.updated_at, mine.updated_at, label);
+    assert.equal(attempt.log?.note, "my note", label);
+    assert.equal(attempt.log?.updated_at, mine.updated_at, label);
   }
 });
 
@@ -217,14 +218,18 @@ test("a write by the user takes an automatic row over for good", async () => {
   assert.deepEqual(await stateOf(HABIT, day), USER_MISSED);
 });
 
-test("a log the user removed hands the day back to automation", async () => {
+test("a log the user removed stays blank after midnight and automation", async () => {
   const day = "2026-06-05";
   await habitsRepo.upsertLog(HABIT, day, false, null);
   await habitsRepo.deleteLog(HABIT, day);
-  assert.equal(await habitsRepo.getLog(HABIT, day), null);
+  await closeHabitDay(USER_ID, day, "2026-06-06T00:00:00.000Z");
 
-  assert.equal((await habitsRepo.upsertAutoLog(HABIT, day, true)).written, true);
-  assert.deepEqual(await stateOf(HABIT, day), AUTO_TICK);
+  assert.deepEqual(await habitsRepo.upsertAutoLog(HABIT, day, true), { log: null, written: false });
+  assert.deepEqual(await stateOf(OTHER_HABIT, day), AUTO_ZERO);
+  assert.equal(await stateOf(HABIT, day), null);
+
+  await habitsRepo.upsertLog(HABIT, day, true, null);
+  assert.deepEqual(await stateOf(HABIT, day), { completed: 1, auto_closed: 0 });
 });
 
 test("the zero the midnight job wrote counts as automatic, one the user wrote does not", async () => {
@@ -284,14 +289,14 @@ test("todo (REST): a status the user flipped after an automatic tick is theirs f
   assert.deepEqual(await stateOf(HABIT, OPEN_DAY), USER_MISSED);
 });
 
-test("todo (REST): removing the log hands the day back, so the next completion ticks it", async () => {
+test("todo (REST): completing a linked todo leaves a cleared day blank", async () => {
   await linkedTodo("todo-1", HABIT, MISSED_DAY);
   await markMissed(HABIT, MISSED_DAY);
   await habitsService.removeLog(USER_ID, HABIT, MISSED_DAY);
 
   await todosService.completeTodo(USER_ID, "todo-1", {});
 
-  assert.deepEqual(await stateOf(HABIT, MISSED_DAY), AUTO_TICK);
+  assert.equal(await stateOf(HABIT, MISSED_DAY), null);
 });
 
 const logPush = (id: string, date: string, completed: boolean) => ({
@@ -306,6 +311,43 @@ const logPush = (id: string, date: string, completed: boolean) => ({
     created_at: "2026-06-01T00:00:00.000Z",
     updated_at: "2026-06-01T00:00:00.000Z",
   },
+});
+
+test("an offline clear syncs by date and survives stale logs and a fresh pull", async () => {
+  const date = "2026-06-05";
+  const otherDate = "2026-06-06";
+  // A placeholder was created after the phone cleared a local log. Its server ID differs.
+  await closeHabitDay(USER_ID, date, "2026-06-07T00:00:00.000Z");
+  const canonical = await habitsRepo.getLog(HABIT, date);
+  assert.ok(canonical);
+  const clearedAt = "2026-06-05T18:00:00.000Z";
+  const pending = (logDate: string) => ({
+    op: "delete" as const,
+    type: "habit_log" as const,
+    payload: { id: `phone-${logDate}`, habit_id: HABIT, log_date: logDate, updated_at: clearedAt },
+  });
+
+  const [clear, clearWithoutServerLog] = await processPush(USER_ID, [pending(date), pending(otherDate)]);
+  assert.equal(clear.server_version?.id, canonical.id);
+  assert.equal(clear.server_version?.deleted_at, clearedAt);
+  assert.equal(clearWithoutServerLog.server_version?.deleted_at, clearedAt);
+  assert.deepEqual(await habitsService.getHabitLogs(USER_ID, HABIT, { from: date, to: otherDate }), []);
+
+  const stale = logPush("offline-before-clear", date, true);
+  const [staleResult] = await processPush(USER_ID, [stale] as never);
+  assert.equal(staleResult.server_version?.deleted_at, clearedAt);
+  const freshPull = await getChangesSince(USER_ID);
+  assert.equal(freshPull.habit_logs.find((log) => log.id === canonical.id)?.deleted_at, clearedAt);
+
+  const relog = logPush("offline-after-clear", date, true);
+  relog.payload.updated_at = "2026-06-08T00:00:00.000Z";
+  const [relogged] = await processPush(USER_ID, [relog] as never);
+  assert.equal(relogged.server_version?.deleted_at, null);
+  assert.equal(relogged.server_version?.completed, true);
+  assert.equal((await habitsRepo.getLog(HABIT, date))?.id, canonical.id);
+
+  const [retried] = await processPush(USER_ID, [pending(date)]);
+  assert.equal(retried.server_version?.completed, true);
 });
 
 const todoDonePush = (id: string) => ({

@@ -12,6 +12,7 @@ export const createDailyTodoLogTables = async (db: TestDb): Promise<void> => {
       icon TEXT,
       color TEXT NOT NULL DEFAULT '#4CAF50',
       frequency_type TEXT NOT NULL DEFAULT 'daily',
+      frequency_interval INTEGER NOT NULL DEFAULT 1,
       target_per_period INTEGER NOT NULL DEFAULT 1,
       active_weekdays TEXT,
       start_date TEXT NOT NULL,

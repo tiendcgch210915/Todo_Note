@@ -7,6 +7,7 @@ process.env.TURSO_AUTH_TOKEN = "";
 const { turso } = await import("../src/config/db.js");
 const { createNotificationTables } = await import("./helpers/migrations.js");
 const todosService = await import("../src/services/todos.js");
+const habitsService = await import("../src/services/habits.js");
 const { processPush } = await import("../src/services/sync.service.js");
 const { getChangesSince } = await import("../src/repositories/sync.repo.js");
 const { createDailyTodoLogTables, clearDailyTodoLogTables } = await import(
@@ -134,6 +135,7 @@ before(async () => {
       icon TEXT,
       color TEXT NOT NULL DEFAULT '#4CAF50',
       frequency_type TEXT NOT NULL DEFAULT 'daily',
+      frequency_interval INTEGER NOT NULL DEFAULT 1,
       target_per_period INTEGER NOT NULL DEFAULT 1,
       active_weekdays TEXT,
       start_date TEXT NOT NULL,
@@ -385,6 +387,105 @@ test("complete linked todos auto-logs habit only when all day todos are done on 
   assert.equal(log?.completed, 1);
 });
 
+test("a subtask and a nested subtask log their own habits on the parent's day", async () => {
+  await insertHabit("habit-parent");
+  await insertHabit("habit-child");
+  await insertHabit("habit-nested");
+  await insertTodo("parent", { habit_id: "habit-parent" });
+
+  const { todo: child } = await todosService.createTodo(USER_ID, {
+    title: "Child",
+    parent_id: "parent",
+    habit_id: "habit-child",
+  });
+  const { todo: nested } = await todosService.createTodo(USER_ID, {
+    title: "Nested child",
+    parent_id: child.id,
+  });
+  await todosService.updateTodo(USER_ID, nested.id, { habit_id: "habit-nested" });
+
+  const completed = await todosService.completeTodo(USER_ID, nested.id, {});
+  assert.equal(completed.todo.scheduled_date, null);
+  assert.equal((await getHabitLog("habit-nested", "2099-01-01"))?.completed, 1);
+  assert.equal(await getHabitLog("habit-child", "2099-01-01"), null);
+  assert.equal(await getHabitLog("habit-parent", "2099-01-01"), null);
+
+  await todosService.completeTodo(USER_ID, child.id, {});
+  assert.equal((await getHabitLog("habit-child", "2099-01-01"))?.completed, 1);
+  assert.equal(await getHabitLog("habit-parent", "2099-01-01"), null);
+});
+
+test("sync completion counts all linked subtasks on the inherited day only", async () => {
+  await insertHabit("habit-shared");
+  await insertTodo("parent-today", { habit_id: "habit-shared" });
+  await insertTodo("child-today", {
+    parent_id: "parent-today", habit_id: "habit-shared", scheduled_date: null,
+  });
+  await insertTodo("child-other-day", {
+    parent_id: "parent-today", habit_id: "habit-shared", scheduled_date: "2099-01-02",
+  });
+
+  await todosService.completeTodo(USER_ID, "parent-today", {});
+  assert.equal((await getHabitLog("habit-shared", "2099-01-01"))?.completed, 0);
+
+  const results = await processPush(USER_ID, [
+    {
+      op: "update",
+      type: "todo",
+      payload: { id: "child-today", updated_at: NEW, status: "done", completed_at: NEW },
+    },
+  ]);
+  assert.equal(results[0].status, "applied");
+  assert.equal((await getHabitLog("habit-shared", "2099-01-01"))?.completed, 1);
+  assert.equal(await getHabitLog("habit-shared", "2099-01-02"), null);
+});
+
+test("mixed links count a linked subtask independently of its unfinished ancestor", async () => {
+  await insertHabit("habit-mixed");
+  await insertTodo("parent", { habit_id: "habit-mixed" });
+  await insertTodo("child", {
+    parent_id: "parent", habit_id: "habit-mixed", scheduled_date: null,
+  });
+  await insertTodo("unlinked-child", { parent_id: "parent", scheduled_date: null });
+  await insertTodo("other-todo", { habit_id: "habit-mixed" });
+
+  await todosService.completeTodo(USER_ID, "child", {});
+  assert.equal((await getHabitLog("habit-mixed", "2099-01-01"))?.completed, 0);
+
+  await todosService.completeTodo(USER_ID, "other-todo", {});
+  assert.equal((await getHabitLog("habit-mixed", "2099-01-01"))?.completed, 1);
+  assert.equal((await todosService.getTodoDetail(USER_ID, "parent")).todo.status, "open");
+});
+
+test("sync evaluates completion after applying later link edits in the batch", async () => {
+  await insertHabit("habit-batch");
+  await insertTodo("todo-a", { habit_id: "habit-batch" });
+  await insertTodo("todo-b");
+
+  const results = await processPush(USER_ID, [
+    { type: "todo", op: "update", payload: { id: "todo-a", status: "done", completed_at: NEW, updated_at: NEW } },
+    { type: "todo", op: "update", payload: { id: "todo-b", habit_id: "habit-batch", updated_at: NEW } },
+  ]);
+
+  assert.deepEqual(results.map(({ status }) => status), ["applied", "applied"]);
+  assert.equal((await getHabitLog("habit-batch", "2099-01-01"))?.completed, 0);
+});
+
+test("an every-two-days habit skips off-cycle Todo completions and syncs its interval", async () => {
+  const habit = await habitsService.createHabit(USER_ID, {
+    title: "Every second day", start_date: "2099-01-01", frequency_interval: 2,
+  });
+  await insertTodo("off-cycle", { habit_id: habit.id, scheduled_date: "2099-01-02" });
+  await insertTodo("on-cycle", { habit_id: habit.id, scheduled_date: "2099-01-03" });
+
+  await todosService.completeTodo(USER_ID, "off-cycle", {});
+  assert.equal(await getHabitLog(habit.id, "2099-01-02"), null);
+  await todosService.completeTodo(USER_ID, "on-cycle", {});
+  assert.equal((await getHabitLog(habit.id, "2099-01-03"))?.completed, 1);
+  const changes = await getChangesSince(USER_ID, null);
+  assert.equal(changes.habits.find(({ id }) => id === habit.id)?.frequency_interval, 2);
+});
+
 test("late completion on a day nobody logged writes an incomplete log", async () => {
   await insertHabit("habit-late");
   await insertTodo("todo-late", {
@@ -446,10 +547,15 @@ test("todos without scheduled_date do not auto-log habits", async () => {
     habit_id: "habit-no-date",
     scheduled_date: null,
   });
+  await insertTodo("child-no-date", {
+    parent_id: "todo-no-date", habit_id: "habit-no-date", scheduled_date: null,
+  });
 
   await todosService.completeTodo(USER_ID, "todo-no-date", {});
+  await todosService.completeTodo(USER_ID, "child-no-date", {});
 
-  assert.equal(await getHabitLog("habit-no-date", "2099-01-01"), null);
+  const logs = await turso.execute("SELECT id FROM habit_logs WHERE habit_id = 'habit-no-date'");
+  assert.equal(logs.rows.length, 0);
 });
 
 test("next recurring todo copies habit_id", async () => {

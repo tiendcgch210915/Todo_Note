@@ -119,6 +119,7 @@ export type SyncHabit = {
   icon: string | null;
   color: string;
   frequency_type: "daily" | "weekly" | "custom";
+  frequency_interval: number;
   target_per_period: number;
   active_weekdays: string | null;
   start_date: string;
@@ -145,6 +146,7 @@ export type SyncHabitLog = {
   habit_id: string;
   log_date: string;
   completed: boolean;
+  auto_closed: boolean;
   note: string | null;
   created_at: string;
   updated_at: string;
@@ -390,10 +392,9 @@ export function toSyncEntity(
       // Defensive: migration 0005 backfilled updated_at from created_at;
       // if created_at was also NULL on an old row, both timestamps can be null.
       const hl_now = nowISO();
-      // getFullEntity (server_version in conflicts) reads SELECT *, so drop the server-only flag here.
-      const { auto_closed: _autoClosed, ...logRow } = row;
       return {
-        ...logRow,
+        ...row,
+        auto_closed: toBool(row.auto_closed),
         completed: toBool(row.completed),
         created_at: (row.created_at as string | null) ?? hl_now,
         updated_at: (row.updated_at as string | null) ?? hl_now,

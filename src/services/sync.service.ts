@@ -18,6 +18,7 @@ import { nowISO } from "../utils/time.js";
 import { fromSyncEntity } from "../sync/sync-serializer.js";
 import type { SyncOp } from "../schemas/api/sync.js";
 import { TodoTimeScopeSchema, type TodoTimeScope } from "../schemas/api/todos.js";
+import { HabitFrequencyIntervalSchema } from "../schemas/api/habits.js";
 import * as habitsRepo from "../repositories/habits.js";
 import { getTemplateForUser } from "../repositories/checklist-templates.js";
 import * as todosRepo from "../repositories/todos.js";
@@ -73,6 +74,12 @@ const todoDeleteScope = (raw: unknown): todosRepo.TodoDeleteScope | null => {
 const TodoSeriesDeleteSchema = z.object({
   recurrence_template_id: z.string().min(1),
   delete_from_date: z.iso.date(),
+});
+
+const HabitLogClearSchema = z.object({
+  habit_id: z.string().min(1),
+  log_date: z.iso.date(),
+  updated_at: z.iso.datetime(),
 });
 
 /**
@@ -175,14 +182,20 @@ export const processPush = async (
   // Series roots whose rule was written by this batch (§3.6 rule propagation).
   const writtenRoots = new Set<string>();
   const timeChanges = new Set<string>();
+  const completedTodos = new Set<string>();
   for (const op of ops) {
-    results.push(await processOp(userId, op, refused, writtenRoots, timeChanges));
+    results.push(await processOp(userId, op, refused, writtenRoots, timeChanges, completedTodos));
   }
   // After the whole batch, not per op: the propagation stamps the occurrences it
   // touches with the server clock, which would beat (LWW) an op later in the same
   // batch that edits one of them, e.g. a completion made offline after the rule edit.
   for (const rootId of writtenRoots) {
     await todosService.propagateRecurrenceRuleSafely(userId, rootId);
+  }
+  // Link edits later in the same batch must be visible to the completion check.
+  for (const todoId of completedTodos) {
+    const todo = await todosRepo.getTodoByIdScoped(todoId, userId);
+    if (todo) await autoLogHabitForCompletedTodo(userId, todo);
   }
   await publishTodoTimeChanges(userId, timeChanges);
   return results;
@@ -195,7 +208,8 @@ async function processOp(
   op: SyncOp,
   refused: Set<string>,
   writtenRoots: Set<string>,
-  timeChanges: Set<string>
+  timeChanges: Set<string>,
+  completedTodos: Set<string>
 ): Promise<OpResult> {
   const { op: opType, type, payload } = op;
 
@@ -272,6 +286,13 @@ async function processOp(
   // Habit → checklist link: absent preserves, null clears, anything else must be a
   // checklist template this user can see (their own or a system template).
   if (
+    type === "habit" && opType !== "delete" && hasOwn(payload, "frequency_interval") &&
+    !HabitFrequencyIntervalSchema.safeParse(payload.frequency_interval).success
+  ) {
+    return { id, status: "error", error: "bad_input" };
+  }
+
+  if (
     type === "habit" &&
     opType !== "delete" &&
     hasOwn(payload, "checklist_template_id") &&
@@ -291,6 +312,29 @@ async function processOp(
       : "this";
   if (deleteScope === null) {
     return { id, status: "error", error: "bad_input" };
+  }
+
+  if (
+    type === "habit_log" && opType === "delete" &&
+    (hasOwn(payload, "habit_id") || hasOwn(payload, "log_date"))
+  ) {
+    const parsed = HabitLogClearSchema.safeParse(payload);
+    if (!parsed.success) return { id, status: "error", error: "bad_input" };
+    const { habit_id: habitId, log_date: logDate, updated_at: clearedAt } = parsed.data;
+    const habit = await habitsRepo.getHabitById(habitId, userId);
+    if (!habit) return { id, status: "error", error: "not_found" };
+
+    await habitsRepo.clearLogForDate(userId, habitId, logDate, clearedAt);
+    const stored = await getHabitLogByNaturalKey(habitId, logDate, userId);
+    if (!stored) return { id, status: "error", error: "not_found" };
+    if (stored.deleted_at !== null) {
+      await habitsRepo.recomputeStreaks(habitId);
+      if (stored.id === id) return { id, status: "applied" };
+    }
+    const version = await getFullEntity(type, stored.id, userId);
+    return version
+      ? { id, status: "conflict", server_version: version }
+      : { id, status: "error", error: "not_found" };
   }
 
   let deleteFromDate: string | undefined;
@@ -421,12 +465,8 @@ async function processOp(
     if (habitId && logDate) {
       const nk = await getHabitLogByNaturalKey(habitId, logDate, userId);
       if (nk && nk.id !== id) {
-        // A tombstone, or a row written by automation (auto_closed: the midnight job's zero
-        // for a day nobody logged, or a tick/zero from a linked todo or checklist), carries no
-        // user intent: the client's log takes over that row. Without this a tick made offline
-        // at 23:50 and pushed after midnight would lose to the job's 00:00 row, and a day the
-        // user marked missed in advance would lose to a todo completion that reached the
-        // server first. A row the user set (auto_closed = 0) is never taken over this way.
+        // A manual log can replace an automatic row. An explicitly cleared day
+        // only accepts a newer manual log, even when the client's ID differs.
         if (nk.deleted_at !== null || nk.auto_closed) {
           // Resurrect / take over
           await resurrectHabitLogRow(nk.id, {
@@ -651,7 +691,7 @@ async function processOp(
         timeChanges.add(id);
       }
       if (afterTodo?.status === "done" && beforeTodo?.status !== "done") {
-        await autoLogHabitForCompletedTodo(userId, afterTodo);
+        completedTodos.add(id);
       }
       if (
         afterTodo &&

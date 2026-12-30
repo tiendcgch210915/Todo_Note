@@ -1,26 +1,8 @@
 import * as habitsRepo from "../repositories/habits.js";
 import * as todosRepo from "../repositories/todos.js";
 import * as usersRepo from "../repositories/users.js";
-import { effectiveTimeZone } from "../utils/time.js";
+import { effectiveTimeZone, localDateOf } from "../utils/time.js";
 import { isDoneOn } from "./checklist-occurrence-done.js";
-
-const isDoneOnSchedule = (todo: todosRepo.TodoRow): boolean => {
-  if (todo.status !== "done" || !todo.completed_at || !todo.scheduled_date) {
-    return false;
-  }
-  return todo.completed_at.slice(0, 10) <= todo.scheduled_date;
-};
-
-// Habit gắn cả todo lẫn checklist: hai cách tick cùng hợp lệ, nên todo làm trễ không được hạ
-// một ngày mà checklist của habit đã hoàn thành xuống "chưa xong".
-const hasCompletedChecklistRunOn = async (
-  userId: string,
-  templateId: string,
-  date: string
-): Promise<boolean> => {
-  const user = await usersRepo.getUserById(userId);
-  return isDoneOn(userId, templateId, date, effectiveTimeZone(user?.timezone));
-};
 
 /**
  * Một todo gắn habit vừa hoàn thành → ghi log tự động cho ngày của todo (xong hết todo của ngày
@@ -34,31 +16,35 @@ export const autoLogHabitForCompletedTodo = async (
   userId: string,
   todo: todosRepo.TodoRow
 ): Promise<habitsRepo.HabitLogRow | null> => {
-  if (todo.status !== "done" || !todo.habit_id || !todo.scheduled_date) {
+  if (todo.status !== "done" || !todo.habit_id) {
     return null;
   }
 
   const habit = await habitsRepo.getHabitById(todo.habit_id, userId);
-  if (!habit) return null;
+  if (!habit || habit.is_archived) return null;
 
-  const linkedTodos = await todosRepo.listTodosByHabitDate(
-    userId,
-    todo.habit_id,
-    todo.scheduled_date
-  );
-  if (linkedTodos.length === 0) return null;
+  const day = await todosRepo.getHabitTodoDay(userId, todo.id, todo.habit_id);
+  if (!day) return null;
+  const { date, todos } = day;
 
-  let completed = linkedTodos.every(isDoneOnSchedule);
+  const user = await usersRepo.getUserById(userId);
+  const zone = effectiveTimeZone(user?.timezone);
+  let completed = todos.every(({ status, completed_at }) => {
+    if (status !== "done" || !completed_at) return false;
+    const at = new Date(completed_at);
+    return !Number.isNaN(at.getTime()) && localDateOf(at, zone) <= date;
+  });
   if (!completed && habit.checklist_template_id) {
-    completed = await hasCompletedChecklistRunOn(
+    completed = await isDoneOn(
       userId,
       habit.checklist_template_id,
-      todo.scheduled_date
+      date,
+      zone
     );
   }
   const { log, written } = await habitsRepo.upsertAutoLog(
     todo.habit_id,
-    todo.scheduled_date,
+    date,
     completed
   );
   if (written) await habitsRepo.recomputeStreaks(todo.habit_id);

@@ -116,6 +116,8 @@ before(async () => {
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
       title TEXT NOT NULL,
+      frequency_type TEXT NOT NULL DEFAULT 'daily',
+      frequency_interval INTEGER NOT NULL DEFAULT 1,
       start_date TEXT NOT NULL,
       end_date TEXT,
       is_archived INTEGER NOT NULL DEFAULT 0,

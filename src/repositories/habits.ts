@@ -10,6 +10,7 @@ export type HabitRow = {
   icon: string | null;
   color: string;
   frequency_type: "daily" | "weekly" | "custom";
+  frequency_interval: number;
   target_per_period: number;
   active_weekdays: string | null;
   start_date: string;
@@ -28,6 +29,7 @@ export type HabitLogRow = {
   habit_id: string;
   log_date: string;
   completed: number;
+  auto_closed: number;
   note: string | null;
   created_at: string;
   updated_at: string;
@@ -36,10 +38,10 @@ export type HabitLogRow = {
 
 const HABIT_COLUMNS =
   "id, user_id, title, description, icon, color, frequency_type, target_per_period, " +
-  "active_weekdays, start_date, end_date, checklist_template_id, current_streak, " +
+  "active_weekdays, frequency_interval, start_date, end_date, checklist_template_id, current_streak, " +
   "longest_streak, is_archived, created_at, updated_at, deleted_at";
 
-const LOG_COLUMNS = "id, habit_id, log_date, completed, note, created_at, updated_at, deleted_at";
+const LOG_COLUMNS = "id, habit_id, log_date, completed, auto_closed, note, created_at, updated_at, deleted_at";
 
 const mapHabit = (row: Record<string, unknown>): HabitRow => ({
   id: row.id as string,
@@ -49,6 +51,7 @@ const mapHabit = (row: Record<string, unknown>): HabitRow => ({
   icon: (row.icon as string | null) ?? null,
   color: row.color as string,
   frequency_type: row.frequency_type as HabitRow["frequency_type"],
+  frequency_interval: Number(row.frequency_interval),
   target_per_period: Number(row.target_per_period),
   active_weekdays: (row.active_weekdays as string | null) ?? null,
   start_date: row.start_date as string,
@@ -67,6 +70,7 @@ const mapLog = (row: Record<string, unknown>): HabitLogRow => ({
   habit_id: row.habit_id as string,
   log_date: row.log_date as string,
   completed: Number(row.completed),
+  auto_closed: Number(row.auto_closed ?? 0),
   note: (row.note as string | null) ?? null,
   created_at: row.created_at as string,
   updated_at: (row.updated_at as string | null) ?? (row.created_at as string),
@@ -90,6 +94,7 @@ export type CreateHabitDb = {
   icon?: string | null;
   color?: string;
   frequency_type?: HabitRow["frequency_type"];
+  frequency_interval?: number;
   target_per_period?: number;
   active_weekdays?: string | null;
   start_date: string;
@@ -104,9 +109,9 @@ export const createHabit = async (input: CreateHabitDb): Promise<HabitRow> => {
     sql: `INSERT INTO habits
           (id, user_id, title, description, icon, color, frequency_type,
            target_per_period, active_weekdays, start_date, end_date,
-           checklist_template_id,
+           checklist_template_id, frequency_interval,
            current_streak, longest_streak, is_archived, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
     args: [
       id,
       input.user_id,
@@ -120,6 +125,7 @@ export const createHabit = async (input: CreateHabitDb): Promise<HabitRow> => {
       input.start_date,
       input.end_date ?? null,
       input.checklist_template_id ?? null,
+      input.frequency_interval ?? 1,
       now,
       now,
     ],
@@ -157,6 +163,7 @@ export type UpdateHabitPatch = Partial<{
   icon: string | null;
   color: string;
   frequency_type: HabitRow["frequency_type"];
+  frequency_interval: number;
   target_per_period: number;
   active_weekdays: string | null;
   start_date: string;
@@ -181,6 +188,7 @@ export const updateHabit = async (
   if (patch.icon !== undefined) push("icon = ?", patch.icon);
   if (patch.color !== undefined) push("color = ?", patch.color);
   if (patch.frequency_type !== undefined) push("frequency_type = ?", patch.frequency_type);
+  if (patch.frequency_interval !== undefined) push("frequency_interval = ?", patch.frequency_interval);
   if (patch.target_per_period !== undefined)
     push("target_per_period = ?", patch.target_per_period);
   if (patch.active_weekdays !== undefined)
@@ -297,7 +305,8 @@ export const upsertLog = async (
  * được. Dòng do người dùng đặt là dòng sống có `auto_closed = 0`; mọi dòng do tự động ghi (job
  * nửa đêm hoặc hàm này) mang `auto_closed = 1` = "không có ý người dùng". Nên:
  *
- *   - chưa có dòng, hoặc dòng đã xóa mềm → ghi `completed` (ngày chưa có trạng thái nào);
+ *   - chưa có dòng → ghi `completed` (ngày chưa có trạng thái nào);
+ *   - dòng đã xóa mềm → giữ trống ngày người dùng đã xóa;
  *   - dòng tự động đang là 0 → chỉ được NÂNG lên 1. Số 0 là chỗ giữ chỗ ("chưa đủ todo", hoặc job
  *     nửa đêm đã đóng ngày); một tick tự động đã có thì không bị hạ xuống;
  *   - dòng do người dùng đặt (0 hay 1) → không đụng gì, kể cả `note` và `updated_at`.
@@ -312,25 +321,29 @@ export const upsertAutoLog = async (
   habitId: string,
   logDate: string,
   completed: boolean
-): Promise<{ log: HabitLogRow; written: boolean }> => {
+): Promise<{ log: HabitLogRow | null; written: boolean }> => {
   const now = nowISO();
   const res = await turso.execute({
     sql: `INSERT INTO habit_logs
             (id, habit_id, log_date, completed, note, created_at, updated_at, deleted_at, auto_closed)
-          VALUES (?, ?, ?, ?, NULL, ?, ?, NULL, 1)
+          SELECT ?, id, ?, ?, NULL, ?, ?, NULL, 1 FROM habits
+          WHERE id = ? AND deleted_at IS NULL AND is_archived = 0
+            AND (frequency_type <> 'daily' OR frequency_interval = 1 OR (
+              start_date <= ? AND (end_date IS NULL OR end_date >= ?)
+              AND (julianday(?) - julianday(start_date)) % frequency_interval = 0
+            ))
           ON CONFLICT(habit_id, log_date) DO UPDATE SET
             completed = excluded.completed,
             updated_at = excluded.updated_at,
             deleted_at = NULL,
             auto_closed = 1
-          WHERE habit_logs.deleted_at IS NOT NULL
-             OR (habit_logs.auto_closed = 1
-                 AND habit_logs.completed = 0
-                 AND excluded.completed = 1)`,
-    args: [newId(), habitId, logDate, completed ? 1 : 0, now, now],
+          WHERE habit_logs.deleted_at IS NULL
+            AND habit_logs.auto_closed = 1
+            AND habit_logs.completed = 0
+            AND excluded.completed = 1`,
+    args: [newId(), logDate, completed ? 1 : 0, now, now, habitId, logDate, logDate, logDate],
   });
   const log = await getLog(habitId, logDate);
-  if (!log) throw new Error("upsertAutoLog: row missing");
   return { log, written: res.rowsAffected > 0 };
 };
 
@@ -353,11 +366,32 @@ export const deleteLog = async (
 ): Promise<boolean> => {
   const now = nowISO();
   const res = await turso.execute({
-    sql: `UPDATE habit_logs SET deleted_at = ?, updated_at = ?
+    sql: `UPDATE habit_logs SET deleted_at = ?, updated_at = ?, note = NULL, auto_closed = 0
           WHERE habit_id = ? AND log_date = ? AND deleted_at IS NULL`,
     args: [now, now, habitId, logDate],
   });
   return res.rowsAffected > 0;
+};
+
+/** Record an offline clear even if the log for this date has no server ID yet. */
+export const clearLogForDate = async (
+  userId: string,
+  habitId: string,
+  logDate: string,
+  clearedAt: string
+): Promise<void> => {
+  await turso.execute({
+    sql: `INSERT INTO habit_logs
+            (id, habit_id, log_date, completed, note, created_at, updated_at, deleted_at)
+          SELECT ?, h.id, ?, 0, NULL, ?, ?, ?
+          FROM habits h WHERE h.id = ? AND h.user_id = ? AND h.deleted_at IS NULL
+          ON CONFLICT(habit_id, log_date) DO UPDATE SET
+            note = NULL, deleted_at = excluded.deleted_at,
+            updated_at = excluded.updated_at, auto_closed = 0
+          WHERE habit_logs.updated_at < excluded.updated_at
+             OR (habit_logs.deleted_at IS NULL AND habit_logs.auto_closed = 1)`,
+    args: [newId(), logDate, clearedAt, clearedAt, clearedAt, habitId, userId],
+  });
 };
 
 export const listLogsInRange = async (
@@ -415,6 +449,8 @@ export const listAllLogsInRange = async (
 export const recomputeStreaks = async (
   habitId: string
 ): Promise<{ current: number; longest: number }> => {
+  const habit = await getHabitByIdAny(habitId);
+  const interval = habit?.frequency_type === "daily" ? habit.frequency_interval : 1;
   const res = await turso.execute({
     sql: "SELECT log_date, completed FROM habit_logs WHERE habit_id = ? AND deleted_at IS NULL ORDER BY log_date ASC",
     args: [habitId],
@@ -422,7 +458,9 @@ export const recomputeStreaks = async (
   const logs = (res.rows as unknown as Record<string, unknown>[]).map((r) => ({
     date: r.log_date as string,
     completed: Number(r.completed),
-  }));
+  })).filter(({ date }) => interval === 1 || !habit || (
+    date >= habit.start_date && dayDiff(habit.start_date, date) % interval === 0
+  ));
 
   // longest: scan asc, đếm chuỗi liên tiếp (date diff = 1) và completed=1
   let longest = 0;
@@ -434,7 +472,7 @@ export const recomputeStreaks = async (
       prev = l.date;
       continue;
     }
-    run = prev && dayDiff(prev, l.date) === 1 ? run + 1 : 1;
+    run = prev && dayDiff(prev, l.date) === interval ? run + 1 : 1;
     if (run > longest) longest = run;
     prev = l.date;
   }
@@ -442,10 +480,15 @@ export const recomputeStreaks = async (
   // current: từ today lùi, đếm liên tiếp completed=1; ngày KHÔNG log = break
   const byDate = new Map(logs.map((l) => [l.date, l.completed]));
   let current = 0;
-  let cursor = todayDate();
+  const today = todayDate();
+  let cursor = today;
+  if (habit && interval > 1 && cursor >= habit.start_date) {
+    cursor = addDays(cursor, -(dayDiff(habit.start_date, cursor) % interval));
+    if (!byDate.has(cursor) && cursor === today) cursor = addDays(cursor, -interval);
+  }
   while (byDate.get(cursor) === 1) {
     current++;
-    cursor = addDays(cursor, -1);
+    cursor = addDays(cursor, -interval);
   }
 
   await turso.execute({
