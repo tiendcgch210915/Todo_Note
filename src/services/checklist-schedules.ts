@@ -38,6 +38,8 @@ export type ScheduleView = {
   recurrence_days_of_week: string | null;
   recurrence_end_date: string | null;
   enabled: boolean;
+  is_important?: boolean;
+  is_urgent?: boolean;
   /** Đang/sắp tạm dừng trong [paused_from, paused_until] (cả hai đầu tính); cùng null = không. */
   paused_from: string | null;
   paused_until: string | null;
@@ -55,6 +57,9 @@ export const toScheduleView = (row: schedulesRepo.ScheduleRow): ScheduleView => 
   recurrence_days_of_week: row.recurrence_days_of_week,
   recurrence_end_date: row.recurrence_end_date,
   enabled: row.enabled === 1,
+  ...(row.enabled === 1
+    ? { is_important: row.is_important === 1, is_urgent: row.is_urgent === 1 }
+    : {}),
   paused_from: row.paused_from,
   paused_until: row.paused_until,
   created_at: row.created_at,
@@ -118,6 +123,9 @@ export type OccurrenceItem = {
   stepCount: number;
   date: string;
   time: string;
+  is_important: boolean;
+  is_urgent: boolean;
+  is_recurring: boolean;
   overridden: boolean;
   /** Đã xong chưa: có lần chạy hoàn thành (tính theo ngày BẮT ĐẦU) hoặc đánh dấu tay, xem `doneDatesOf`. */
   done: boolean;
@@ -129,9 +137,10 @@ export type OccurrenceItem = {
 export const listOccurrences = async (
   userId: string,
   from: string,
-  to: string
+  to: string,
+  now: Date = new Date()
 ): Promise<OccurrenceItem[]> => {
-  await finishSchedulesForUserSafely(userId);
+  await finishSchedulesForUserSafely(userId, now);
   const [ctx, schedules] = await Promise.all([
     settingsRepo.getUserContext(userId),
     schedulesRepo.listLiveSchedulesForUsers([userId]),
@@ -174,6 +183,9 @@ export const listOccurrences = async (
         stepCount: steps.get(schedule.template_id) ?? 0,
         date: occurrence.date,
         time: occurrence.time,
+        is_important: schedule.is_important === 1,
+        is_urgent: schedule.is_urgent === 1,
+        is_recurring: schedule.recurrence_type !== null,
         overridden: occurrence.overridden,
         done: done.has(occurrence.date),
         manual: manual.get(occurrence.date) ?? null,

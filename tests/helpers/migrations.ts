@@ -135,6 +135,14 @@ export const createNotificationTables = async (db: TestDb): Promise<void> => {
   await applyMigrationFileOnce(db, "0016_notification_jobs.sql", "notification_jobs");
   // 0017 thêm bảng lịch checklist và dựng lại notification_jobs (kind checklist_due).
   await applyMigrationFileOnce(db, "0017_checklist_schedules.sql", "checklist_schedules");
+  await applyMigrationFileWhen(db, "0021_checklist_schedule_pause.sql", async () => {
+    const columns = await db.execute("PRAGMA table_info(checklist_schedules)");
+    return !columns.rows.some((row) => row.name === "paused_from");
+  });
+  await applyMigrationFileWhen(db, "0033_checklist_schedule_eisenhower.sql", async () => {
+    const columns = await db.execute("PRAGMA table_info(checklist_schedules)");
+    return !columns.rows.some((row) => row.name === "is_important");
+  });
   // 0018 thêm cột review_time và dựng lại notification_jobs (nhắc lặp + digest_review).
   await applyMigrationFileWhen(db, "0018_overdue_nudges_and_review.sql", async () => {
     const columns = await db.execute("PRAGMA table_info(notification_settings)");

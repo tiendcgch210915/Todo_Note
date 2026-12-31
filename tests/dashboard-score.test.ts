@@ -6,7 +6,9 @@ process.env.TURSO_AUTH_TOKEN = "";
 
 const { turso } = await import("../src/config/db.js");
 const dashboard = await import("../src/services/dashboard.js");
-const { createDailyTodoLogTables, clearDailyTodoLogTables } = await import(
+const { applyAllMigrations } = await import("./helpers/migrations.js");
+const { insertUser } = await import("./helpers/notification-fixtures.js");
+const { clearDailyTodoLogTables } = await import(
   "./helpers/daily-todo-log-tables.js"
 );
 
@@ -66,9 +68,9 @@ const insertHabit = async (
 ): Promise<void> => {
   await turso.execute({
     sql: `INSERT INTO habits
-          (id, user_id, title, start_date, end_date, is_archived, deleted_at)
-          VALUES (?, ?, ?, ?, ?, 0, NULL)`,
-    args: [id, USER_ID, id, startDate, endDate],
+          (id, user_id, title, start_date, end_date, is_archived, created_at, updated_at, deleted_at)
+          VALUES (?, ?, ?, ?, ?, 0, ?, ?, NULL)`,
+    args: [id, USER_ID, id, startDate, endDate, NOW, NOW],
   });
 };
 
@@ -78,61 +80,15 @@ const insertHabitLog = async (
   completed: number
 ): Promise<void> => {
   await turso.execute({
-    sql: `INSERT INTO habit_logs (id, habit_id, log_date, completed)
-          VALUES (?, ?, ?, ?)`,
-    args: [`log-${habitId}-${date}`, habitId, date, completed],
+    sql: `INSERT INTO habit_logs (id, habit_id, log_date, completed, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?)`,
+    args: [`log-${habitId}-${date}`, habitId, date, completed, NOW, NOW],
   });
 };
 
 before(async () => {
-  await turso.execute(`
-    CREATE TABLE IF NOT EXISTS todos (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      parent_id TEXT,
-      title TEXT NOT NULL,
-      description TEXT,
-      status TEXT NOT NULL DEFAULT 'open',
-      scheduled_date TEXT,
-      time TEXT,
-      recurrence_type TEXT,
-      recurrence_template_id TEXT,
-      is_important INTEGER,
-      is_urgent INTEGER,
-      is_frog INTEGER NOT NULL DEFAULT 0,
-      frog_date TEXT,
-      position INTEGER NOT NULL DEFAULT 0,
-      estimated_minutes INTEGER,
-      actual_minutes INTEGER,
-      due_at TEXT,
-      completed_at TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      deleted_at TEXT
-    )
-  `);
-  await turso.execute(`
-    CREATE TABLE IF NOT EXISTS habits (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      title TEXT NOT NULL,
-      frequency_type TEXT NOT NULL DEFAULT 'daily',
-      frequency_interval INTEGER NOT NULL DEFAULT 1,
-      start_date TEXT NOT NULL,
-      end_date TEXT,
-      is_archived INTEGER NOT NULL DEFAULT 0,
-      deleted_at TEXT
-    )
-  `);
-  await turso.execute(`
-    CREATE TABLE IF NOT EXISTS habit_logs (
-      id TEXT PRIMARY KEY,
-      habit_id TEXT NOT NULL,
-      log_date TEXT NOT NULL,
-      completed INTEGER NOT NULL DEFAULT 1
-    )
-  `);
-  await createDailyTodoLogTables(turso);
+  await applyAllMigrations(turso);
+  await insertUser(turso, USER_ID);
 });
 
 beforeEach(async () => {

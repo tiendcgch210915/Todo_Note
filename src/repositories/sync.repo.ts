@@ -826,6 +826,8 @@ export const upsertEntity = async (
         p.start_date, p.time, p.recurrence_type ?? null, p.recurrence_interval ?? null,
         p.recurrence_days_of_week ?? null, p.recurrence_end_date ?? null, p.enabled ?? 1,
       ];
+      const important = p.is_important ?? null;
+      const urgent = p.is_urgent ?? null;
       // Tạm dừng: payload không nhắc tới (app cũ) thì giữ khoảng đang có; dòng đang bị xóa mềm
       // được dựng lại "từ đầu" nên không dừng. Có nhắc tới thì luôn là cặp (đã kiểm ở Zod).
       const pauseGiven = p.paused_from !== undefined || p.paused_until !== undefined;
@@ -839,6 +841,8 @@ export const upsertEntity = async (
                 SET template_id = ?, start_date = ?, time = ?, recurrence_type = ?,
                     recurrence_interval = ?, recurrence_days_of_week = ?,
                     recurrence_end_date = ?, enabled = ?,
+                    is_important = COALESCE(?, CASE WHEN deleted_at IS NULL THEN is_important ELSE 0 END),
+                    is_urgent = COALESCE(?, CASE WHEN deleted_at IS NULL THEN is_urgent ELSE 0 END),
                     paused_from = CASE WHEN ? = 1 THEN ?
                                        WHEN deleted_at IS NOT NULL THEN NULL
                                        ELSE paused_from END,
@@ -848,7 +852,7 @@ export const upsertEntity = async (
                     updated_at = ?, deleted_at = ?
                 WHERE id = ? AND user_id = ?`,
           args: dbArgs([
-            p.template_id, ...fields,
+            p.template_id, ...fields, important, urgent,
             pauseGiven ? 1 : 0, pause[0], pauseGiven ? 1 : 0, pause[1],
             updatedAt, deletedAt, row.id, userId,
           ]),
@@ -858,10 +862,11 @@ export const upsertEntity = async (
           sql: `INSERT INTO checklist_schedules
                 (id, user_id, template_id, start_date, time, recurrence_type,
                  recurrence_interval, recurrence_days_of_week, recurrence_end_date, enabled,
-                 paused_from, paused_until, created_at, updated_at, deleted_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+                 is_important, is_urgent, paused_from, paused_until, created_at, updated_at, deleted_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           args: dbArgs([
-            p.id, userId, p.template_id, ...fields, ...pause, createdAt, updatedAt, deletedAt,
+            p.id, userId, p.template_id, ...fields, important ?? 0, urgent ?? 0, ...pause,
+            createdAt, updatedAt, deletedAt,
           ]),
         });
       }

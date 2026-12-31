@@ -33,6 +33,8 @@ export const ScheduleFieldsSchema = z
     recurrence_days_of_week: WeekdaysStr.nullable().optional(),
     recurrence_end_date: IsoDate.nullable().optional(),
     enabled: z.boolean().optional(),
+    is_important: z.boolean().optional(),
+    is_urgent: z.boolean().optional(),
     // Tạm dừng [paused_from, paused_until], cả hai đầu tính; luôn đi theo cặp.
     paused_from: IsoDate.nullable().optional(),
     paused_until: IsoDate.nullable().optional(),
@@ -79,6 +81,8 @@ export const normalizeScheduleFields = (input: ScheduleFieldsInput): ScheduleFie
     start_date: input.start_date,
     time: input.time,
     enabled: input.enabled ?? true,
+    is_important: input.is_important,
+    is_urgent: input.is_urgent,
     ...(pauseGiven
       ? { paused_from: input.paused_from ?? null, paused_until: input.paused_until ?? null }
       : {}),

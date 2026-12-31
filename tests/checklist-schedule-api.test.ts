@@ -18,6 +18,7 @@ const { processPush } = await import("../src/services/sync.service.js");
 const { default: Fastify } = await import("fastify");
 const { default: userAuth } = await import("../src/plugins/user-auth.js");
 const { default: checklistsRoutes } = await import("../src/routes/api/v1/checklists.js");
+const { default: dashboardRoutes } = await import("../src/routes/api/v1/dashboard.js");
 const { signUserToken } = await import("../src/services/api-auth.js");
 const { addDays, localDateOf } = await import("../src/utils/time.js");
 const { applyAllMigrations } = await import("./helpers/migrations.js");
@@ -35,6 +36,7 @@ before(async () => {
   await applyAllMigrations(turso);
   await app.register(userAuth);
   await app.register(checklistsRoutes, { prefix: "/checklists" });
+  await app.register(dashboardRoutes, { prefix: "/dashboard" });
   await app.ready();
 });
 
@@ -47,6 +49,7 @@ beforeEach(async () => {
     "notification_jobs",
     "notification_settings",
     "user_devices",
+    "checklist_occurrence_marks",
     "checklist_schedule_overrides",
     "checklist_schedules",
     "checklist_run_items",
@@ -143,6 +146,8 @@ test("PUT creates the schedule and answers with it; GET returns the same", async
   assert.equal(schedule.recurrence_days_of_week, null);
   assert.equal(schedule.recurrence_end_date, "2026-12-31");
   assert.equal(schedule.enabled, true, "enabled defaults to true and is a boolean");
+  assert.equal(schedule.is_important, false);
+  assert.equal(schedule.is_urgent, false);
   assert.equal(typeof schedule.id, "string");
   assert.equal(typeof schedule.created_at, "string");
   assert.equal(typeof schedule.updated_at, "string");
@@ -217,6 +222,8 @@ const invalidBodies: Array<[string, unknown]> = [
   ["an empty weekday entry", daily({ recurrence_type: "weekly", recurrence_days_of_week: "1,,3" })],
   ["a trailing comma", daily({ recurrence_type: "weekly", recurrence_days_of_week: "1,3," })],
   ["a non-boolean enabled", daily({ enabled: "yes" })],
+  ["a non-boolean is_important", daily({ is_important: "true" })],
+  ["a non-boolean is_urgent", daily({ is_urgent: 1 })],
   ["a body that is an array", ["nope"]],
 ];
 
@@ -254,6 +261,24 @@ test("enabled:false keeps the schedule but turns it off, and it disappears from 
   assert.equal(off.body.schedule.enabled, false);
   assert.equal((await getSchedule(A)).body.schedule.enabled, false);
   assert.deepEqual((await occurrences("2026-06-01", "2026-06-03")).body.items, []);
+});
+
+test("priority is hidden while disabled and preserved until the schedule is deleted", async () => {
+  await putSchedule(A, daily({ is_important: true, is_urgent: true }));
+  const edited = (await putSchedule(A, daily({ is_urgent: false }))).body.schedule;
+  assert.equal(edited.is_important, true);
+  assert.equal(edited.is_urgent, false);
+
+  await putSchedule(A, daily({ enabled: false }));
+  const off = (await getSchedule(A)).body.schedule;
+  assert.equal("is_important" in off, false);
+  assert.equal("is_urgent" in off, false);
+  assert.equal((await putSchedule(A, daily())).body.schedule.is_important, true);
+
+  await deleteSchedule(A);
+  const revived = (await putSchedule(A, daily())).body.schedule;
+  assert.equal(revived.is_important, false);
+  assert.equal(revived.is_urgent, false);
 });
 
 test("DELETE is 204, removes the schedule, is idempotent, and PUT revives it", async () => {
@@ -356,14 +381,52 @@ test("occurrences are returned in the documented shape, sorted by date, time the
   const res = await occurrences("2099-06-01", "2099-06-02");
 
   assert.equal(res.status, 200);
+  const defaults = { is_important: false, is_urgent: false, is_recurring: true };
   assert.deepEqual(res.body, {
     items: [
-      { checklistId: B, title: "Đi ngủ", stepCount: 2, date: "2099-06-01", time: "07:00", overridden: false, done: false, manual: null },
-      { checklistId: A, title: "Rời nhà", stepCount: 3, date: "2099-06-01", time: "08:00", overridden: false, done: false, manual: null },
-      { checklistId: B, title: "Đi ngủ", stepCount: 2, date: "2099-06-02", time: "07:00", overridden: false, done: false, manual: null },
-      { checklistId: A, title: "Rời nhà", stepCount: 3, date: "2099-06-02", time: "08:00", overridden: false, done: false, manual: null },
+      { ...defaults, checklistId: B, title: "Đi ngủ", stepCount: 2, date: "2099-06-01", time: "07:00", overridden: false, done: false, manual: null },
+      { ...defaults, checklistId: A, title: "Rời nhà", stepCount: 3, date: "2099-06-01", time: "08:00", overridden: false, done: false, manual: null },
+      { ...defaults, checklistId: B, title: "Đi ngủ", stepCount: 2, date: "2099-06-02", time: "07:00", overridden: false, done: false, manual: null },
+      { ...defaults, checklistId: A, title: "Rời nhà", stepCount: 3, date: "2099-06-02", time: "08:00", overridden: false, done: false, manual: null },
     ],
   });
+});
+
+test("Eisenhower includes open checklist reminders alongside todos on their scheduled day", async () => {
+  const date = "2099-06-01";
+  const nextDay = addDays(date, 1);
+  await fx.insertTodo(turso, { id: "existing-todo", scheduledDate: date, isImportant: 1, isUrgent: 1 });
+  await putSchedule(A, daily({ start_date: date, is_important: true, is_urgent: true }));
+  await putOccurrence(A, date, { time: "21:15" });
+  await putSchedule(SYS, daily({ start_date: date, is_important: true }), OTHER_USER_ID);
+
+  const matrix = (day: string, userId = USER_ID) =>
+    call("GET", `/dashboard/eisenhower?date=${day}`, undefined, userId);
+  const first = await matrix(date);
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.counts, { q1: 2, q2: 0, q3: 0, q4: 0 });
+  assert.equal(first.body.by_quadrant.q1[0].id, "existing-todo");
+  const entry = first.body.by_quadrant.q1[1];
+  assert.equal(entry.checklist_id, A);
+  assert.equal(entry.time, "21:15");
+  assert.equal(entry.scheduled_date, date);
+  assert.equal(entry.status, "open");
+  assert.equal(entry.is_recurring, true);
+  assert.equal(entry.is_important, true);
+  assert.equal(entry.is_urgent, true);
+  assert.notEqual((await matrix(nextDay)).body.by_quadrant.q1[0].id, entry.id);
+  assert.equal((await matrix(date, OTHER_USER_ID)).body.by_quadrant.q2[0].checklist_id, SYS);
+
+  const today = (await call("GET", `/dashboard/today?date=${date}`)).body;
+  assert.deepEqual(today.eisenhower_counts, first.body.counts);
+  assert.deepEqual(today.todos, { total: 1, done: 0 });
+
+  await call("PUT", `/checklists/templates/${A}/occurrences/${date}/status`, { status: "done" });
+  await putOccurrence(A, nextDay, { skipped: true });
+  assert.equal((await matrix(date)).body.counts.q1, 1);
+  assert.equal((await matrix(nextDay)).body.counts.q1, 0);
+  await putSchedule(A, daily({ start_date: date, enabled: false }));
+  assert.equal((await matrix(addDays(date, 2))).body.counts.q1, 0);
 });
 
 test("same date and time: ties are broken by title", async () => {
@@ -666,6 +729,22 @@ test("sync: the pulled schedule carries every field the app needs", async () => 
   assert.equal(row.deleted_at, null);
 });
 
+test("sync: priority flags round-trip as booleans and older clients can omit them", async () => {
+  const [created] = await push("checklist_schedule", "create", schedulePayload("sched-1", {
+    is_important: true,
+    is_urgent: true,
+  }));
+  assert.equal(created.status, "applied");
+  await push("checklist_schedule", "update", schedulePayload("sched-1", {
+    is_urgent: false,
+    updated_at: LATER,
+  }));
+  const [row] = (await getChangesSince(USER_ID, null)).checklist_schedules;
+  assert.equal(row.is_important, true);
+  assert.equal(row.is_urgent, false);
+  assert.equal((await getSchedule(A)).body.schedule.is_important, true);
+});
+
 test("sync: the server keeps one schedule per checklist and tells the app to merge in place", async () => {
   await putSchedule(A, daily({ time: "07:30" })); // REST created it first
   const restId = (await getSchedule(A)).body.schedule.id as string;
@@ -698,6 +777,7 @@ test("sync: an invalid schedule is bad_input and nothing is written", async () =
     schedulePayload("s6", { recurrence_end_date: "2026-05-01" }),
     schedulePayload("s7", { template_id: "" }),
     schedulePayload("s8", { template_id: undefined }),
+    schedulePayload("s9", { is_urgent: 1 }),
   ];
   for (const payload of bad) {
     const [result] = await push("checklist_schedule", "create", payload);
@@ -740,6 +820,8 @@ test("sync: deleting a schedule leaves a tombstone in the delta, removes its ove
   const delta = await getChangesSince(USER_ID, NOW);
   const tombstone = delta.checklist_schedules.find((s) => s.id === "sched-1") as Json;
   assert.ok(tombstone.deleted_at, "pull with `since` returns the soft-deleted row");
+  assert.equal("is_important" in tombstone, false);
+  assert.equal("is_urgent" in tombstone, false);
   const overrideTombstone = delta.checklist_schedule_overrides.find((s) => s.id === "ov-1") as Json;
   assert.ok(overrideTombstone.deleted_at, "its overrides are removed with it");
 

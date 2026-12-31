@@ -15,6 +15,8 @@ export type ScheduleRow = {
   recurrence_end_date: string | null;
   /** 0 | 1 */
   enabled: number;
+  is_important: number;
+  is_urgent: number;
   /** Khoảng tạm dừng [paused_from, paused_until], cả hai đầu tính; cùng null = không dừng. */
   paused_from: string | null;
   paused_until: string | null;
@@ -58,6 +60,9 @@ export type ScheduleFields = {
   recurrence_days_of_week: string | null;
   recurrence_end_date: string | null;
   enabled: boolean;
+  /** Omitted flags keep their stored values on live schedules. */
+  is_important?: boolean;
+  is_urgent?: boolean;
   /**
    * Khoảng tạm dừng. `undefined` = người gọi không nhắc tới: giữ nguyên khoảng đang có (lịch vừa
    * được tạo lại sau khi xóa thì không dừng). `null` = bỏ tạm dừng. Luôn đi theo cặp.
@@ -68,7 +73,8 @@ export type ScheduleFields = {
 
 const SCHEDULE_COLUMNS =
   "id, user_id, template_id, start_date, time, recurrence_type, recurrence_interval, " +
-  "recurrence_days_of_week, recurrence_end_date, enabled, paused_from, paused_until, " +
+  "recurrence_days_of_week, recurrence_end_date, enabled, is_important, is_urgent, " +
+  "paused_from, paused_until, " +
   "created_at, updated_at, deleted_at";
 
 const OVERRIDE_COLUMNS =
@@ -102,6 +108,8 @@ const mapSchedule = (row: Record<string, unknown>): ScheduleRow => ({
   recurrence_days_of_week: (row.recurrence_days_of_week as string | null) ?? null,
   recurrence_end_date: (row.recurrence_end_date as string | null) ?? null,
   enabled: Number(row.enabled),
+  is_important: Number(row.is_important),
+  is_urgent: Number(row.is_urgent),
   paused_from: (row.paused_from as string | null) ?? null,
   paused_until: (row.paused_until as string | null) ?? null,
   created_at: row.created_at as string,
@@ -173,12 +181,14 @@ export const upsertSchedule = async (
 ): Promise<ScheduleRow> => {
   const now = nowISO();
   const pauseGiven = fields.paused_from !== undefined || fields.paused_until !== undefined;
+  const important = fields.is_important === undefined ? null : Number(fields.is_important);
+  const urgent = fields.is_urgent === undefined ? null : Number(fields.is_urgent);
   await turso.execute({
     sql: `INSERT INTO checklist_schedules
           (id, user_id, template_id, start_date, time, recurrence_type, recurrence_interval,
-           recurrence_days_of_week, recurrence_end_date, enabled, paused_from, paused_until,
-           created_at, updated_at, deleted_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+           recurrence_days_of_week, recurrence_end_date, enabled, is_important, is_urgent,
+           paused_from, paused_until, created_at, updated_at, deleted_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
           ON CONFLICT(user_id, template_id) DO UPDATE SET
             start_date = excluded.start_date,
             time = excluded.time,
@@ -187,6 +197,10 @@ export const upsertSchedule = async (
             recurrence_days_of_week = excluded.recurrence_days_of_week,
             recurrence_end_date = excluded.recurrence_end_date,
             enabled = excluded.enabled,
+            is_important = COALESCE(?, CASE WHEN checklist_schedules.deleted_at IS NULL
+                                           THEN checklist_schedules.is_important ELSE 0 END),
+            is_urgent = COALESCE(?, CASE WHEN checklist_schedules.deleted_at IS NULL
+                                        THEN checklist_schedules.is_urgent ELSE 0 END),
             paused_from = CASE WHEN ? = 1 THEN excluded.paused_from
                                WHEN checklist_schedules.deleted_at IS NOT NULL THEN NULL
                                ELSE checklist_schedules.paused_from END,
@@ -206,10 +220,14 @@ export const upsertSchedule = async (
       fields.recurrence_days_of_week,
       fields.recurrence_end_date,
       fields.enabled ? 1 : 0,
+      important ?? 0,
+      urgent ?? 0,
       fields.paused_from ?? null,
       fields.paused_until ?? null,
       now,
       now,
+      important,
+      urgent,
       pauseGiven ? 1 : 0,
       pauseGiven ? 1 : 0,
     ],

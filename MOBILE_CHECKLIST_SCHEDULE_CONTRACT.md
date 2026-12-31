@@ -23,6 +23,8 @@
 | `recurrence_days_of_week` | `"1,3,5"` \| `null` | Mon=1 ... Sun=7. Only used by `weekly`. |
 | `recurrence_end_date` | `YYYY-MM-DD` \| `null` | The **end date of the schedule**, valid for repeating AND non-repeating schedules. Inclusive, must not be before `start_date`. Once it has passed the whole schedule is removed (see "Finished schedules are removed"). |
 | `enabled` | boolean | `false` keeps the schedule but stops occurrences and reminders. |
+| `is_important` | boolean | Eisenhower importance for every occurrence of this reminder. Returned for enabled schedules. |
+| `is_urgent` | boolean | Eisenhower urgency for every occurrence of this reminder. Returned for enabled schedules. |
 | `paused_from` | `YYYY-MM-DD` \| `null` | Start of the pause window (see "Pausing a schedule"). Always set together with `paused_until`. |
 | `paused_until` | `YYYY-MM-DD` \| `null` | Last paused day, inclusive, not before `paused_from`. Both `null` = not paused. |
 | `created_at`, `updated_at` | ISO UTC | |
@@ -33,6 +35,7 @@ Normalisation applied by the server (REST and sync alike):
 - `daily` / `custom` -> `recurrence_interval` defaults to 1; `recurrence_days_of_week` is stored as `null`.
 - `weekly` -> `recurrence_interval` defaults to 1; weekdays are sorted and de-duplicated (`"5,1,3,1"` becomes `"1,3,5"`). No weekdays = repeat on the weekday of `start_date`.
 - `enabled` defaults to `true`.
+- `is_important` and `is_urgent` default to `false` on new or recreated schedules. Omitting either on a live schedule keeps its saved value. Disabled schedules keep both values internally and omit them from REST and sync responses. Sync tombstones also omit both fields.
 - `paused_from` / `paused_until`: both `null` or both a real date with `paused_until >= paused_from`; anything else is `400 bad_input` (REST) / `bad_input` (sync op). **Leaving both keys out keeps the pause the schedule already has** (so an older app editing the time does not lift a pause); sending both as `null` clears it. A schedule that is deleted and set again starts from scratch, not paused.
 
 ### How occurrences are expanded (mirror this if you compute offline)
@@ -140,7 +143,9 @@ Creates or replaces the schedule (idempotent; a second PUT keeps the same `id`, 
   "recurrence_interval": 1,
   "recurrence_days_of_week": "1,3,5",
   "recurrence_end_date": null,
-  "enabled": true
+  "enabled": true,
+  "is_important": true,
+  "is_urgent": false
 }
 ```
 
@@ -158,6 +163,8 @@ Creates or replaces the schedule (idempotent; a second PUT keeps the same `id`, 
     "recurrence_days_of_week": "1,3,5",
     "recurrence_end_date": null,
     "enabled": true,
+    "is_important": true,
+    "is_urgent": false,
     "created_at": "2026-06-01T00:00:00.000Z",
     "updated_at": "2026-06-01T00:00:00.000Z"
   }
@@ -227,6 +234,9 @@ Occurrences of every enabled schedule of the user, both ends inclusive, **at mos
       "stepCount": 3,
       "date": "2026-06-01",
       "time": "07:30",
+      "is_important": true,
+      "is_urgent": false,
+      "is_recurring": true,
       "overridden": false,
       "done": true,
       "manual": null
@@ -236,10 +246,19 @@ Occurrences of every enabled schedule of the user, both ends inclusive, **at mos
 ```
 
 - `stepCount`: live steps of the checklist.
+- `is_important` and `is_urgent` come from the schedule. `is_recurring` is true for a repeating schedule.
 - `overridden`: the time comes from a per-day override.
 - `done`: see "When is a day done": a completed run that **started** that local day, or a `done` mark, unless an `open` mark is newer than every such run. An abandoned or deleted run does not count; neither does another user's run.
 - `manual`: the live mark of that day, `"done"` | `"open"`, or `null` when the day is automatic.
 - Deleted checklists, deleted schedules and disabled schedules are not listed. An override left behind for a day the schedule no longer covers is ignored.
+
+### `GET /dashboard/eisenhower?date=YYYY-MM-DD`
+
+Open checklist occurrences for the requested date appear in `by_quadrant` alongside todos. The same rules as the occurrence endpoint apply, including time overrides, paused dates, skipped dates and completion. Both flags true place an item in Q1, important only in Q2, urgent only in Q3, and both false in Q4.
+
+Each checklist entry has the same display fields as a todo, plus `checklist_id` (the template ID). Use `id` (`checklist:<template-id>:<date>`) as the card key and `checklist_id` with `scheduled_date` for checklist actions. To complete the card, use the checklist run flow or `PUT /checklists/templates/:id/occurrences/:date/status`. Edit priority on the checklist schedule.
+
+`GET /dashboard/today` includes these entries in `eisenhower_counts`. Todo totals and scores use todo records.
 
 ### Errors
 

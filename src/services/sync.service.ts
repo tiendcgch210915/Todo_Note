@@ -98,8 +98,7 @@ const normalizeSyncSchedulePayload = (
     if (typeof payload.template_id !== "string" || payload.template_id === "") return null;
     const parsed = ScheduleFieldsSchema.safeParse(payload);
     if (!parsed.success) return null;
-    const fields = normalizeScheduleFields(parsed.data);
-    return { ...fields, enabled: fields.enabled ? 1 : 0 };
+    return fromSyncEntity(normalizeScheduleFields(parsed.data), type);
   }
   const parsed = ScheduleOverrideFieldsSchema.safeParse(payload);
   if (!parsed.success) return null;

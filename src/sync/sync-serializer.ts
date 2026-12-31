@@ -248,6 +248,8 @@ export type SyncChecklistSchedule = {
   recurrence_days_of_week: string | null;
   recurrence_end_date: string | null;
   enabled: boolean;
+  is_important?: boolean;
+  is_urgent?: boolean;
   created_at: string;
   updated_at: string;
   deleted_at: string | null;
@@ -416,9 +418,14 @@ export function toSyncEntity(
     }
 
     case "checklist_schedule": {
+      const { is_important, is_urgent, ...schedule } = row;
+      const enabled = toBool(schedule.enabled);
       return {
-        ...row,
-        enabled: toBool(row.enabled),
+        ...schedule,
+        enabled,
+        ...(enabled && schedule.deleted_at == null
+          ? { is_important: toBool(is_important), is_urgent: toBool(is_urgent) }
+          : {}),
       };
     }
 
@@ -542,6 +549,8 @@ export function fromSyncEntity(
 
     case "checklist_schedule": {
       if ("enabled" in stripped) stripped.enabled = fromBool(stripped.enabled);
+      if (stripped.is_important !== undefined) stripped.is_important = fromBool(stripped.is_important);
+      if (stripped.is_urgent !== undefined) stripped.is_urgent = fromBool(stripped.is_urgent);
       break;
     }
 

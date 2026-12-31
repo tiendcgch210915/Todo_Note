@@ -1,6 +1,8 @@
 import * as dashRepo from "../repositories/dashboard.js";
 import * as usersRepo from "../repositories/users.js";
 import * as dailyTodoLogs from "./daily-todo-logs.js";
+import { isValidCalendarDate } from "./checklist-schedule.js";
+import { listOccurrences } from "./checklist-schedules.js";
 import {
   listDayTopLevel,
   listTagsForTodoIds,
@@ -53,6 +55,8 @@ export const getTodayStats = async (
   const date = query.date ?? dailyTodoLogs.vietnamToday(now);
   const isClosedDay = dailyTodoLogs.isClosedTodoDate(date, now);
   const counts = { q1: 0, q2: 0, q3: 0, q4: 0 };
+  const checklists = await listChecklistMatrixItems(userId, date, now);
+  for (const item of checklists) counts[item.quadrant]++;
 
   if (isClosedDay) {
     const [summary, habits] = await Promise.all([
@@ -111,6 +115,8 @@ export const getTodayStats = async (
 
 export type EisenhowerTodo = {
   id: string;
+  /** Present for checklist occurrences. Use this ID for checklist actions. */
+  checklist_id?: string;
   title: string;
   status: string;
   scheduled_date: string | null;
@@ -174,6 +180,31 @@ const toLoggedEisenhowerTodo = (
   };
 };
 
+const listChecklistMatrixItems = async (
+  userId: string,
+  date: string,
+  now: Date
+): Promise<EisenhowerTodo[]> => {
+  if (!isValidCalendarDate(date)) return [];
+  const occurrences = await listOccurrences(userId, date, date, now);
+  return occurrences.filter((item) => !item.done).map((item) => ({
+    id: `checklist:${item.checklistId}:${item.date}`,
+    checklist_id: item.checklistId,
+    title: item.title,
+    status: "open",
+    scheduled_date: item.date,
+    time: item.time,
+    is_recurring: item.is_recurring,
+    is_important: item.is_important,
+    is_urgent: item.is_urgent,
+    is_frog: false,
+    frog_date: null,
+    quadrant: quadrantOf(Number(item.is_important), Number(item.is_urgent)),
+    tags: [],
+    tag_ids: [],
+  }));
+};
+
 export const getEisenhower = async (
   userId: string,
   query: EisenhowerQueryInput,
@@ -191,6 +222,7 @@ export const getEisenhower = async (
     q4: [],
   };
   const counts = { q1: 0, q2: 0, q3: 0, q4: 0 };
+  const checklists = await listChecklistMatrixItems(userId, date, now);
 
   if (dailyTodoLogs.isClosedTodoDate(date, now)) {
     await dailyTodoLogs.ensureUserTodoDayClosed(userId, date, now);
@@ -201,16 +233,20 @@ export const getEisenhower = async (
       by_quadrant[q].push(toLoggedEisenhowerTodo(t));
       counts[q]++;
     }
-    return { date, counts, by_quadrant };
+  } else {
+    const todos = await dashRepo.listDayTopLevelStats(userId, date);
+    const open = todos.filter((todo) => todo.status !== "done");
+    const tagMap = await listTagsForTodoIds(open.map((todo) => todo.id));
+    for (const t of open) {
+      const q = quadrantOf(t.is_important, t.is_urgent);
+      by_quadrant[q].push(toEisenhowerTodo(t, tagMap.get(t.id) ?? []));
+      counts[q]++;
+    }
   }
 
-  const todos = await dashRepo.listDayTopLevelStats(userId, date);
-  const open = todos.filter((todo) => todo.status !== "done");
-  const tagMap = await listTagsForTodoIds(open.map((todo) => todo.id));
-  for (const t of open) {
-    const q = quadrantOf(t.is_important, t.is_urgent);
-    by_quadrant[q].push(toEisenhowerTodo(t, tagMap.get(t.id) ?? []));
-    counts[q]++;
+  for (const item of checklists) {
+    by_quadrant[item.quadrant].push(item);
+    counts[item.quadrant]++;
   }
   return { date, counts, by_quadrant };
 };
