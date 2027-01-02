@@ -100,8 +100,7 @@ const CURSOR_SQL = `
 /**
  * Điền completed=0 cho mọi habit thiếu log của `date` và đẩy cursor tới `date`, tất cả trong
  * MỘT batch: mỗi ngày hoặc xong trọn vẹn hoặc không có gì, rồi chạy lại là idempotent.
- * Trả về số habit được duyệt. Cố ý KHÔNG tính lại streak: một dòng 0
- * không đổi kết quả streak, và tính lại sẽ bump habits.updated_at của mọi habit mỗi đêm.
+ * Trả về số habit được duyệt. Service tính lại streak một lần cho cả đợt đóng ngày.
  */
 export const closeHabitDay = async (
   userId: string,

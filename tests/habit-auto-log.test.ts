@@ -13,6 +13,7 @@ process.env.GOOGLE_APPLICATION_CREDENTIALS = "./does-not-exist-service-account.j
 const { turso } = await import("../src/config/db.js");
 const habitsRepo = await import("../src/repositories/habits.js");
 const { closeHabitDay } = await import("../src/repositories/habit-day-close.js");
+const { closeHabitDaysForUser } = await import("../src/services/habit-day-close.js");
 const habitsService = await import("../src/services/habits.js");
 const todosService = await import("../src/services/todos.js");
 const checklistsService = await import("../src/services/checklists.js");
@@ -20,6 +21,7 @@ const { autoLogHabitsForCompletedRun } = await import("../src/services/checklist
 const { processPush } = await import("../src/services/sync.service.js");
 const { getChangesSince } = await import("../src/repositories/sync.repo.js");
 const { applyAllMigrations } = await import("./helpers/migrations.js");
+const { addDays, getLocalNowParts } = await import("../src/utils/time.js");
 const fx = await import("./helpers/notification-fixtures.js");
 
 /**
@@ -153,6 +155,35 @@ beforeEach(async () => {
   await fx.insertTemplateWithItems(turso, { id: TEMPLATE, itemCount: 2 });
   await fx.insertHabit(turso, { id: HABIT });
   await fx.insertHabit(turso, { id: OTHER_HABIT });
+});
+
+test("local midnight protects one missed day and resets after a second", async () => {
+  await fx.insertHabitLog(turso, { id: "first", habitId: HABIT, logDate: "2026-06-08", completed: 1 });
+  const streak = async () => (await habitsRepo.getHabitById(HABIT, USER_ID))?.current_streak;
+
+  await closeHabitDaysForUser(USER_ID, "Asia/Ho_Chi_Minh", new Date("2026-06-09T17:00:00Z"));
+  assert.equal(await streak(), 1);
+  assert.deepEqual(await stateOf(HABIT, "2026-06-09"), AUTO_ZERO);
+
+  await closeHabitDaysForUser(USER_ID, "Asia/Ho_Chi_Minh", new Date("2026-06-10T17:00:00Z"));
+  assert.equal(await streak(), 0);
+  assert.equal((await habitRow(HABIT)).longest_streak, 1);
+});
+
+test("a synced completion resumes a frozen streak and a later miss breaks it", async () => {
+  const today = getLocalNowParts("Asia/Ho_Chi_Minh").date;
+  await turso.execute({ sql: "UPDATE habits SET start_date = ? WHERE id = ?", args: [addDays(today, -3), HABIT] });
+  await fx.insertHabitLog(turso, { id: "first", habitId: HABIT, logDate: addDays(today, -3), completed: 1 });
+  const stamp = new Date().toISOString();
+  const result = await processPush(USER_ID, [{ type: "habit_log", op: "create", payload: {
+    id: "resumed", habit_id: HABIT, log_date: addDays(today, -1), completed: true,
+    created_at: stamp, updated_at: stamp,
+  } }]);
+  assert.equal(result[0].status, "applied");
+  assert.equal((await habitsRepo.getHabitById(HABIT, USER_ID))?.current_streak, 2);
+
+  const missed = await markMissed(HABIT, today);
+  assert.deepEqual(missed.streaks, { current: 0, longest: 2 });
 });
 
 // ── the rule, at the repository ──────────────────────────────────────────────

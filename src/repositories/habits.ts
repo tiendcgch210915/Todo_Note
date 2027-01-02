@@ -1,6 +1,7 @@
 import { turso } from "../config/db.js";
 import { newId } from "../utils/id.js";
-import { addDays, dayDiff, nowISO, todayDate } from "../utils/time.js";
+import { calculateHabitStreak, type HabitStreak } from "../utils/habit-streak.js";
+import { addDays, getLocalNowParts, nowISO } from "../utils/time.js";
 
 export type HabitRow = {
   id: string;
@@ -313,7 +314,7 @@ export const upsertLog = async (
  *
  * Một câu lệnh nguyên tử (điều kiện nằm ở WHERE của DO UPDATE), nên không có khe đọc-rồi-ghi trước
  * một lần sửa tay đang diễn ra. `written` = false khi không ghi gì: nơi gọi bỏ qua tính lại streak
- * (tính lại sẽ bump `habits.updated_at` vô ích).
+ * khi trạng thái ngày không đổi.
  *
  * Dòng ghi trước quy tắc này có `auto_closed = 0` nên được coi là của người dùng (an toàn hơn).
  */
@@ -446,54 +447,85 @@ export const listAllLogsInRange = async (
 // Streak compute (gọi sau mỗi upsert/delete log)
 // ============================================================
 
-export const recomputeStreaks = async (
-  habitId: string
-): Promise<{ current: number; longest: number }> => {
-  const habit = await getHabitByIdAny(habitId);
-  const interval = habit?.frequency_type === "daily" ? habit.frequency_interval : 1;
+type StreakRow = Pick<HabitRow, "id" | "frequency_type" | "frequency_interval" |
+  "start_date" | "end_date" | "current_streak" | "longest_streak"> & {
+  timezone: string;
+  log_date: string | null;
+  completed: number | null;
+};
+
+const refreshStreaks = async (
+  scope: "id" | "user_id",
+  value: string,
+  now: Date,
+  retries = 2,
+): Promise<Map<string, HabitStreak>> => {
+  // Older zero logs and absent days are equivalent. Keep recent zeros because
+  // an explicit miss today consumes the freeze immediately.
+  const earliestToday = addDays(now.toISOString().slice(0, 10), -1);
+  const streakLogFilter = "deleted_at IS NULL AND (completed = 1 OR log_date >= ?)";
   const res = await turso.execute({
-    sql: "SELECT log_date, completed FROM habit_logs WHERE habit_id = ? AND deleted_at IS NULL ORDER BY log_date ASC",
-    args: [habitId],
+    sql: `SELECT h.id, h.frequency_type, h.frequency_interval, h.start_date, h.end_date,
+                 h.current_streak, h.longest_streak, u.timezone, l.log_date, l.completed
+          FROM habits h JOIN users u ON u.id = h.user_id
+          LEFT JOIN habit_logs l ON l.habit_id = h.id
+            AND l.deleted_at IS NULL AND (l.completed = 1 OR l.log_date >= ?)
+          WHERE h.${scope} = ? AND h.deleted_at IS NULL`,
+    args: [earliestToday, value],
   });
-  const logs = (res.rows as unknown as Record<string, unknown>[]).map((r) => ({
-    date: r.log_date as string,
-    completed: Number(r.completed),
-  })).filter(({ date }) => interval === 1 || !habit || (
-    date >= habit.start_date && dayDiff(habit.start_date, date) % interval === 0
-  ));
-
-  // longest: scan asc, đếm chuỗi liên tiếp (date diff = 1) và completed=1
-  let longest = 0;
-  let run = 0;
-  let prev: string | null = null;
-  for (const l of logs) {
-    if (l.completed !== 1) {
-      run = 0;
-      prev = l.date;
-      continue;
+  const byHabit = new Map<string, { habit: StreakRow; logs: Map<string, boolean> }>();
+  for (const row of res.rows as unknown as StreakRow[]) {
+    let entry = byHabit.get(row.id);
+    if (!entry) {
+      entry = { habit: row, logs: new Map() };
+      byHabit.set(row.id, entry);
     }
-    run = prev && dayDiff(prev, l.date) === interval ? run + 1 : 1;
-    if (run > longest) longest = run;
-    prev = l.date;
+    if (row.log_date !== null) entry.logs.set(row.log_date, row.completed === 1);
   }
 
-  // current: từ today lùi, đếm liên tiếp completed=1; ngày KHÔNG log = break
-  const byDate = new Map(logs.map((l) => [l.date, l.completed]));
-  let current = 0;
-  const today = todayDate();
-  let cursor = today;
-  if (habit && interval > 1 && cursor >= habit.start_date) {
-    cursor = addDays(cursor, -(dayDiff(habit.start_date, cursor) % interval));
-    if (!byDate.has(cursor) && cursor === today) cursor = addDays(cursor, -interval);
+  const streaks = new Map<string, HabitStreak>();
+  const updates: { sql: string; args: (string | number | null)[] }[] = [];
+  for (const { habit, logs } of byHabit.values()) {
+    const today = getLocalNowParts(habit.timezone, now).date;
+    const interval = habit.frequency_type === "daily" ? habit.frequency_interval : 1;
+    const streak = calculateHabitStreak(logs, today, habit.start_date, habit.end_date, interval);
+    streaks.set(habit.id, streak);
+    if (streak.current !== habit.current_streak || streak.longest !== habit.longest_streak) {
+      // The sync write cursor tracks this derived update. Keep the habit's edit clock for LWW,
+      // and retry if another request changed the inputs while this snapshot was being scored.
+      const logSnapshot = [...logs.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, done]) => `${date}:${Number(done)}`)
+        .join(",");
+      updates.push({
+        sql: `UPDATE habits SET current_streak = ?, longest_streak = ?
+              WHERE id = ? AND deleted_at IS NULL
+                AND current_streak = ? AND longest_streak = ?
+                AND frequency_type = ? AND frequency_interval = ? AND start_date = ? AND end_date IS ?
+                AND (SELECT timezone FROM users WHERE id = habits.user_id) = ?
+                AND COALESCE((SELECT GROUP_CONCAT(status) FROM (
+                  SELECT log_date || ':' || completed AS status FROM habit_logs
+                  WHERE habit_id = ? AND ${streakLogFilter} ORDER BY log_date
+                )), '') = ?`,
+        args: [streak.current, streak.longest, habit.id, habit.current_streak, habit.longest_streak,
+          habit.frequency_type, habit.frequency_interval, habit.start_date, habit.end_date,
+          habit.timezone, habit.id, earliestToday, logSnapshot],
+      });
+    }
   }
-  while (byDate.get(cursor) === 1) {
-    current++;
-    cursor = addDays(cursor, -interval);
+  if (updates.length > 0) {
+    const results = await turso.batch(updates, "write");
+    if (results.some(({ rowsAffected }) => rowsAffected === 0)) {
+      if (retries === 0) throw new Error("Habit logs changed during streak recomputation");
+      return refreshStreaks(scope, value, now, retries - 1);
+    }
   }
+  return streaks;
+};
 
-  await turso.execute({
-    sql: "UPDATE habits SET current_streak = ?, longest_streak = ?, updated_at = ? WHERE id = ?",
-    args: [current, longest, nowISO(), habitId],
-  });
-  return { current, longest };
+export const recomputeStreaks = async (habitId: string): Promise<HabitStreak> =>
+  (await refreshStreaks("id", habitId, new Date())).get(habitId) ?? { current: 0, longest: 0 };
+
+export const refreshHabitStreaksForUser = async (userId: string, now: Date): Promise<void> => {
+  await refreshStreaks("user_id", userId, now);
 };

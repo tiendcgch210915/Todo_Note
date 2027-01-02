@@ -1,4 +1,5 @@
 import * as closeRepo from "../repositories/habit-day-close.js";
+import { refreshHabitStreaksForUser } from "../repositories/habits.js";
 import * as usersRepo from "../repositories/users.js";
 import {
   addDays,
@@ -33,6 +34,10 @@ export const closeHabitDaysForUser = async (
   // Không habit nào thì không có gì để đóng — và không ghi cursor, để người dùng tạo habit
   // sau này không bị coi là "đã đóng" tới một ngày cũ.
   if (!(await closeRepo.userHasLiveHabit(userId))) return { days: 0, habits: 0 };
+
+  // Elapsed days can freeze or break a streak even when no log was written.
+  // Refresh before moving the cursor so a failed refresh is retried.
+  await refreshHabitStreaksForUser(userId, now);
 
   const earliest = addDays(target, -(MAX_CATCHUP_DAYS - 1));
   let from = cursor === null ? target : addDays(cursor, 1);
@@ -126,7 +131,10 @@ export const ensureHabitDaysClosedSafe = async (
     const user = await usersRepo.getUserById(userId);
     if (!user || user.deleted_at) return;
     const timezone = effectiveTimeZone(user.timezone);
-    await closeHabitDaysForUser(userId, timezone, now);
+    const closed = await closeHabitDaysForUser(userId, timezone, now);
+    // Refresh existing rows on the first read after startup, including users
+    // whose day was already closed before this version was deployed.
+    if (closed.days === 0 && due === undefined) await refreshHabitStreaksForUser(userId, now);
 
     const nextMidnight = localDateTimeToUtc(
       addDays(localDateOf(now, timezone), 1),

@@ -78,6 +78,11 @@ export const updateHabit = async (
   await assertChecklistVisible(userId, patch.checklist_template_id);
   const row = await habitsRepo.updateHabit(id, userId, patch);
   if (!row) throw new ServiceError("not_found");
+  if (patch.start_date !== undefined || patch.end_date !== undefined ||
+      patch.frequency_type !== undefined || patch.frequency_interval !== undefined) {
+    const streak = await habitsRepo.recomputeStreaks(id);
+    return { ...row, current_streak: streak.current, longest_streak: streak.longest };
+  }
   return row;
 };
 

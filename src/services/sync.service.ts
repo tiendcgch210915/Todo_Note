@@ -182,8 +182,9 @@ export const processPush = async (
   const writtenRoots = new Set<string>();
   const timeChanges = new Set<string>();
   const completedTodos = new Set<string>();
+  const changedHabits = new Set<string>();
   for (const op of ops) {
-    results.push(await processOp(userId, op, refused, writtenRoots, timeChanges, completedTodos));
+    results.push(await processOp(userId, op, refused, writtenRoots, timeChanges, completedTodos, changedHabits));
   }
   // After the whole batch, not per op: the propagation stamps the occurrences it
   // touches with the server clock, which would beat (LWW) an op later in the same
@@ -196,6 +197,7 @@ export const processPush = async (
     const todo = await todosRepo.getTodoByIdScoped(todoId, userId);
     if (todo) await autoLogHabitForCompletedTodo(userId, todo);
   }
+  for (const habitId of changedHabits) await habitsRepo.recomputeStreaks(habitId);
   await publishTodoTimeChanges(userId, timeChanges);
   return results;
 };
@@ -208,7 +210,8 @@ async function processOp(
   refused: Set<string>,
   writtenRoots: Set<string>,
   timeChanges: Set<string>,
-  completedTodos: Set<string>
+  completedTodos: Set<string>,
+  changedHabits: Set<string>,
 ): Promise<OpResult> {
   const { op: opType, type, payload } = op;
 
@@ -327,7 +330,7 @@ async function processOp(
     const stored = await getHabitLogByNaturalKey(habitId, logDate, userId);
     if (!stored) return { id, status: "error", error: "not_found" };
     if (stored.deleted_at !== null) {
-      await habitsRepo.recomputeStreaks(habitId);
+      changedHabits.add(habitId);
       if (stored.id === id) return { id, status: "applied" };
     }
     const version = await getFullEntity(type, stored.id, userId);
@@ -473,6 +476,7 @@ async function processOp(
             note: payload.note,
             updated_at: payload.updated_at,
           });
+          changedHabits.add(habitId);
         }
         const sv = await getFullEntity("habit_log", nk.id, userId);
         return { id, status: "conflict", server_version: sv ?? {} };
@@ -642,6 +646,10 @@ async function processOp(
       }
     } else {
       await softDeleteEntity(type, id, delAt);
+      if (type === "habit_log") {
+        const log = await getFullEntity(type, id, userId);
+        if (typeof log?.habit_id === "string") changedHabits.add(log.habit_id);
+      }
       if (type === "checklist_run") {
         await notificationTriggers.onChecklistRunChanged(userId, id);
       }
@@ -655,6 +663,13 @@ async function processOp(
       partialUpdate: (opType === "update" || type === "todo") && entityInfo !== null,
       timeEdit,
     });
+    if (type === "habit_log" && typeof dbPayload.habit_id === "string") {
+      changedHabits.add(dbPayload.habit_id);
+    }
+    if (type === "habit" && ["start_date", "end_date", "frequency_type", "frequency_interval"]
+      .some((key) => hasOwn(payload, key))) {
+      changedHabits.add(id);
+    }
     if (timeEdit) timeChanges.add(id);
     for (const siblingId of siblingIds) {
       timeChanges.add(siblingId);
